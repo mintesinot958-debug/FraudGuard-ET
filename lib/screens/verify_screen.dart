@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'dart:typed_data';
+import 'package:camera/camera.dart';
 import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
@@ -22,6 +24,8 @@ class _VerifyScreenState extends State<VerifyScreen> {
   final phoneNumber = TextEditingController();
   final qrData = TextEditingController();
   bool busy = false;
+  XFile? evidence;
+  Uint8List? evidencePreview;
   Map<String, dynamic>? res;
   late Future<List<Map<String, dynamic>>> _banksFuture;
 
@@ -60,16 +64,53 @@ class _VerifyScreenState extends State<VerifyScreen> {
     if (!opened) _snack(L.t('receipt_open_fail'));
   }
 
-  Future<void> _pick(ImageSource source) async {
+  Future<void> _openLiveScanner() async {
     if (kIsWeb) {
-      _snack(L.t('ocr_unavailable_browser'));
+      await _pick(ImageSource.camera);
       return;
     }
+
+    final result = await Navigator.of(context).push<Map<String, dynamic>>(
+      MaterialPageRoute(
+        builder: (_) => const LiveCameraScanner(),
+        fullscreenDialog: true,
+      ),
+    );
+    if (result == null) return;
+
+    setState(() {
+      final qrDataValue = result['qrData']?.toString();
+      final txId = result['txId']?.toString();
+      final amount = result['amount'];
+      if (qrDataValue != null && qrDataValue.isNotEmpty) {
+        qrData.text = qrDataValue;
+      }
+      if (txId != null && txId.isNotEmpty) {
+        tx.text = txId;
+      } else if (qrDataValue != null && qrDataValue.isNotEmpty) {
+        tx.text = qrDataValue;
+      }
+      if (amount != null) {
+        amt.text = amount.toString();
+      }
+    });
+  }
+
+  Future<void> _pick(ImageSource source) async {
     final f = await ImagePicker()
         .pickImage(source: source, imageQuality: 60, maxWidth: 1280);
     if (f == null) return;
-    setState(() => busy = true);
+    setState(() {
+      evidence = f;
+      busy = true;
+    });
     try {
+      evidencePreview = await f.readAsBytes();
+      if (mounted) setState(() {});
+      if (kIsWeb) {
+        _snack(L.t('camera_evidence_ready'));
+        return;
+      }
       final inputImage = InputImage.fromFilePath(f.path);
 
       // 1. Scan for Barcodes / QR Codes
@@ -120,7 +161,7 @@ class _VerifyScreenState extends State<VerifyScreen> {
               subtitle: Text(L.t('point_qr_paper_receipt')),
               onTap: () {
                 Navigator.pop(context);
-                _pick(ImageSource.camera);
+                _openLiveScanner();
               },
             ),
             ListTile(
@@ -148,6 +189,10 @@ class _VerifyScreenState extends State<VerifyScreen> {
     }
     setState(() => busy = true);
     try {
+      String? evidenceUrl;
+      if (evidence != null) {
+        evidenceUrl = await BackendApi.instance.uploadEvidence(evidence!);
+      }
       final result = await BackendApi.instance.verifyReceipt(
         bank: bank,
         reference: tx.text.trim(),
@@ -156,6 +201,7 @@ class _VerifyScreenState extends State<VerifyScreen> {
             (bank == 'boa' || bank == 'cbe') ? accountNumber.text.trim() : null,
         phoneNumber: bank == 'cbebirr' ? phoneNumber.text.trim() : null,
         qrData: qrData.text.trim(),
+        evidenceUrl: evidenceUrl,
       );
       if (mounted) setState(() => res = result);
     } on ApiException catch (error) {
@@ -264,6 +310,29 @@ class _VerifyScreenState extends State<VerifyScreen> {
               ),
             ),
           ),
+          if (evidencePreview != null) ...[
+            const SizedBox(height: 12),
+            Card(
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: Image.memory(
+                      evidencePreview!,
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.verified_user_outlined),
+                    title: Text(L.t('camera_evidence_ready')),
+                    subtitle: Text(L.t('camera_evidence_upload_note')),
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (busy)
             const Padding(
                 padding: EdgeInsets.symmetric(vertical: 16),
@@ -392,6 +461,208 @@ class _VerifyScreenState extends State<VerifyScreen> {
           const SizedBox(height: 40),
         ],
       ),
+    );
+  }
+}
+
+class LiveCameraScanner extends StatefulWidget {
+  const LiveCameraScanner({super.key});
+
+  @override
+  State<LiveCameraScanner> createState() => _LiveCameraScannerState();
+}
+
+class _LiveCameraScannerState extends State<LiveCameraScanner> {
+  CameraController? _controller;
+  final BarcodeScanner _barcodeScanner = BarcodeScanner();
+  final TextRecognizer _textRecognizer =
+      TextRecognizer(script: TextRecognitionScript.latin);
+  bool _initializing = true;
+  bool _processing = false;
+  String? _error;
+  DateTime _lastOcrAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  void initState() {
+    super.initState();
+    _initialize();
+  }
+
+  Future<void> _initialize() async {
+    try {
+      final cameras = await availableCameras();
+      if (cameras.isEmpty) {
+        throw Exception('No camera available');
+      }
+      final backCamera = cameras.firstWhere(
+        (camera) => camera.lensDirection == CameraLensDirection.back,
+        orElse: () => cameras.first,
+      );
+      final controller = CameraController(
+        backCamera,
+        ResolutionPreset.high,
+        enableAudio: false,
+        imageFormatGroup: ImageFormatGroup.yuv420,
+      );
+      await controller.initialize();
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      setState(() {
+        _controller = controller;
+        _initializing = false;
+      });
+      await controller.startImageStream(_processFrame);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _initializing = false;
+          _error = 'Could not start the camera.';
+        });
+      }
+    }
+  }
+
+  InputImageRotation _rotationForSensor(int sensorOrientation) {
+    switch (sensorOrientation) {
+      case 90:
+        return InputImageRotation.rotation90deg;
+      case 180:
+        return InputImageRotation.rotation180deg;
+      case 270:
+        return InputImageRotation.rotation270deg;
+      default:
+        return InputImageRotation.rotation0deg;
+    }
+  }
+
+  InputImage? _inputImageFromFrame(CameraImage image) {
+    final format = InputImageFormatValue.fromRawValue(image.format.raw);
+    if (format == null) return null;
+    final allBytes = <int>[];
+    for (final plane in image.planes) {
+      allBytes.addAll(plane.bytes);
+    }
+    final sensorOrientation = _controller?.description.sensorOrientation ?? 0;
+    return InputImage.fromBytes(
+      bytes: Uint8List.fromList(allBytes),
+      metadata: InputImageMetadata(
+        size: Size(image.width.toDouble(), image.height.toDouble()),
+        rotation: _rotationForSensor(sensorOrientation),
+        format: format,
+        bytesPerRow: image.planes.first.bytesPerRow,
+      ),
+    );
+  }
+
+  Future<void> _processFrame(CameraImage image) async {
+    if (_processing || !mounted) return;
+    _processing = true;
+    try {
+      final inputImage = _inputImageFromFrame(image);
+      if (inputImage == null) return;
+
+      final barcodes = await _barcodeScanner.processImage(inputImage);
+      if (barcodes.isNotEmpty) {
+        final value =
+            barcodes.first.displayValue ?? barcodes.first.rawValue ?? '';
+        if (value.isNotEmpty) {
+          await _controller?.stopImageStream();
+          if (mounted) {
+            Navigator.of(context).pop({
+              'qrData': value,
+              'txId': value,
+              'amount': null,
+            });
+          }
+          return;
+        }
+      }
+
+      final now = DateTime.now();
+      if (now.difference(_lastOcrAt).inMilliseconds < 800) return;
+      _lastOcrAt = now;
+      final recognized = await _textRecognizer.processImage(inputImage);
+      final parsed = FraudEngine.parseReceipt(recognized.text);
+      if (parsed.txId != null || parsed.amount != null) {
+        await _controller?.stopImageStream();
+        if (mounted) {
+          Navigator.of(context).pop({
+            'qrData': '',
+            'txId': parsed.txId,
+            'amount': parsed.amount,
+          });
+        }
+      }
+    } catch (_) {
+      // Keep the preview active; the next frame will retry scanning.
+    } finally {
+      _processing = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    _barcodeScanner.close();
+    _textRecognizer.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        title: const Text('Live QR / Receipt Scan'),
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+      ),
+      body: _initializing
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      _error!,
+                      style: const TextStyle(color: Colors.white),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                )
+              : controller != null && controller.value.isInitialized
+                  ? Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        CameraPreview(controller),
+                        Center(
+                          child: Container(
+                            width: 280,
+                            height: 360,
+                            decoration: BoxDecoration(
+                              border: Border.all(
+                                color: Colors.white,
+                                width: 2,
+                              ),
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          left: 24,
+                          right: 24,
+                          bottom: 32,
+                          child: FilledButton(
+                            onPressed: () => Navigator.of(context).pop(),
+                            child: const Text('Cancel'),
+                          ),
+                        ),
+                      ],
+                    )
+                  : const SizedBox.shrink(),
     );
   }
 }

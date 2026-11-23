@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import '../l10n.dart';
 import '../services/auth_store.dart';
 import '../services/backend_api.dart';
@@ -31,23 +32,32 @@ class _DashboardScreenState extends State<DashboardScreen> {
   ];
 
   late Future<List<Map<String, dynamic>>> _history;
+  late Future<List<Map<String, dynamic>>> _users;
 
   @override
   void initState() {
     super.initState();
     _history = _load();
+    _users = _loadUsers();
   }
 
   Future<List<Map<String, dynamic>>> _load() => BackendApi.instance.history(
         admin: AuthStore.instance.isAdmin,
       );
 
+  Future<List<Map<String, dynamic>>> _loadUsers() => AuthStore.instance.isAdmin
+      ? BackendApi.instance.listUsers()
+      : Future.value(const <Map<String, dynamic>>[]);
+
   Future<void> _refresh() async {
-    setState(() => _history = _load());
+    setState(() {
+      _history = _load();
+      _users = _loadUsers();
+    });
     try {
-      await _history;
+      await Future.wait([_history, _users]);
     } catch (_) {
-      // The FutureBuilder shows the error and a Retry button.
+      // The FutureBuilders show their own errors and retry buttons.
     }
   }
 
@@ -129,6 +139,83 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ?.copyWith(fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 16),
+              if (isAdmin) ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      L.t('users'),
+                      style: theme.textTheme.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.bold),
+                    ),
+                    IconButton(
+                      tooltip: L.t('refresh'),
+                      onPressed: () => setState(() => _users = _loadUsers()),
+                      icon: const Icon(Icons.refresh),
+                    ),
+                  ],
+                ),
+                FutureBuilder<List<Map<String, dynamic>>>(
+                  future: _users,
+                  builder: (context, userSnapshot) {
+                    if (userSnapshot.hasError) {
+                      return Card(
+                        child: ListTile(
+                          leading: const Icon(Icons.error_outline),
+                          title: Text(L.t('admin_load_fail')),
+                          trailing: IconButton(
+                            tooltip: L.t('retry'),
+                            onPressed: () =>
+                                setState(() => _users = _loadUsers()),
+                            icon: const Icon(Icons.refresh),
+                          ),
+                        ),
+                      );
+                    }
+                    if (!userSnapshot.hasData) {
+                      return const Card(
+                        child: Padding(
+                          padding: EdgeInsets.all(16),
+                          child: LinearProgressIndicator(),
+                        ),
+                      );
+                    }
+
+                    final users = userSnapshot.data!;
+                    if (users.isEmpty) {
+                      return Card(
+                        child: ListTile(
+                          leading: const Icon(Icons.people_outline),
+                          title: Text(L.t('no_users')),
+                        ),
+                      );
+                    }
+                    return Card(
+                      child: Column(
+                        children: [
+                          for (final user in users)
+                            ListTile(
+                              leading: const CircleAvatar(
+                                child: Icon(Icons.person),
+                              ),
+                              title: Text(
+                                user['email']?.toString() ?? L.t('user_role'),
+                              ),
+                              subtitle: Text(
+                                '${L.t('role')}: ${user['role'] == 'admin' ? L.t('admin_role') : L.t('user_role')}',
+                              ),
+                              trailing: Text(
+                                _userCreatedDate(user['created_at']),
+                                style: theme.textTheme.labelSmall,
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+                const SizedBox(height: 16),
+              ],
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.compare_arrows),
@@ -304,6 +391,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         );
       },
     );
+  }
+
+  String _userCreatedDate(dynamic value) {
+    final date = DateTime.tryParse(value?.toString() ?? '');
+    return date == null ? '' : DateFormat.yMMMd().format(date);
   }
 }
 

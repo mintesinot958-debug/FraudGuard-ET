@@ -41,6 +41,7 @@ class ReceiptSubmission(BaseModel):
     account_number: str | None = Field(default=None, max_length=64)
     phone_number: str | None = Field(default=None, max_length=32)
     qr_data: str | None = Field(default=None, max_length=8192)
+    evidence_url: str | None = Field(default=None, max_length=500)
 
 
 class TransferSubmission(BaseModel):

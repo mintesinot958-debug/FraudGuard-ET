@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ApiException implements Exception {
@@ -127,7 +128,8 @@ class BackendApi {
       double? amount,
       String? accountNumber,
       String? phoneNumber,
-      String? qrData}) async {
+      String? qrData,
+      String? evidenceUrl}) async {
     return await _request('POST', '/transactions/verify', body: {
       'bank': bank,
       if (reference != null) 'reference': reference,
@@ -135,7 +137,39 @@ class BackendApi {
       if (accountNumber != null) 'account_number': accountNumber,
       if (phoneNumber != null) 'phone_number': phoneNumber,
       if (qrData != null) 'qr_data': qrData,
+      if (evidenceUrl != null) 'evidence_url': evidenceUrl,
     }) as Map<String, dynamic>;
+  }
+
+  Future<String> uploadEvidence(XFile evidence) async {
+    final uri = Uri.parse('$baseUrl/transactions/evidence');
+    final request = http.MultipartRequest('POST', uri);
+    request.headers.addAll({
+      if (_token != null) 'Authorization': 'Bearer $_token',
+    });
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'evidence',
+        await evidence.readAsBytes(),
+        filename: evidence.name,
+      ),
+    );
+
+    final streamed = await request.send().timeout(const Duration(seconds: 30));
+    final response = await http.Response.fromStream(streamed);
+    dynamic data;
+    try {
+      data = response.body.isEmpty ? null : jsonDecode(response.body);
+    } catch (_) {
+      data = null;
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _errorMessage(data) ??
+            'Evidence upload failed (${response.statusCode}).',
+      );
+    }
+    return (data as Map<String, dynamic>)['evidence_url'] as String;
   }
 
   Future<List<Map<String, dynamic>>> history({bool admin = false}) async {

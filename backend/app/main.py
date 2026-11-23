@@ -71,8 +71,10 @@ from .security import (
 UPLOAD_ROOT = os.getenv("UPLOADS_DIR", "uploads")
 UPLOAD_DIR = os.path.join(UPLOAD_ROOT, "videos")
 IMAGE_UPLOAD_DIR = os.path.join(UPLOAD_ROOT, "education")
+EVIDENCE_UPLOAD_DIR = os.path.join(UPLOAD_ROOT, "evidence")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(IMAGE_UPLOAD_DIR, exist_ok=True)
+os.makedirs(EVIDENCE_UPLOAD_DIR, exist_ok=True)
 logger = logging.getLogger(__name__)
 
 Base.metadata.create_all(bind=engine)
@@ -840,8 +842,46 @@ def auth_me(user: User = Depends(get_current_user)):
     return user
 
 
+@app.post("/transactions/evidence", status_code=201)
+async def upload_transaction_evidence(
+    evidence: UploadFile = File(...),
+    _: User = Depends(get_current_user),
+) -> dict[str, str]:
+    extensions = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }
+    if evidence.content_type not in {"application/octet-stream", *extensions.keys()}:
+        raise HTTPException(status_code=415, detail="Use a JPEG, PNG, or WebP image.")
+
+    evidence_bytes = await evidence.read(5 * 1024 * 1024 + 1)
+    if len(evidence_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Images must be 5 MB or less.")
+    if evidence_bytes.startswith(b"\xff\xd8\xff"):
+        detected_type = "image/jpeg"
+    elif evidence_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_type = "image/png"
+    elif evidence_bytes.startswith(b"RIFF") and evidence_bytes[8:12] == b"WEBP":
+        detected_type = "image/webp"
+    else:
+        raise HTTPException(status_code=415, detail="The uploaded file is not a valid image.")
+    if evidence.content_type not in {"application/octet-stream", detected_type}:
+        raise HTTPException(
+            status_code=415,
+            detail="Image content does not match its file type.",
+        )
+
+    filename = f"{uuid.uuid4().hex}{extensions[detected_type]}"
+    with open(os.path.join(EVIDENCE_UPLOAD_DIR, filename), "wb") as target:
+        target.write(evidence_bytes)
+    return {"evidence_url": f"/uploads/evidence/{filename}"}
+
+
 @app.post("/transactions/verify", response_model=TransactionResponse, status_code=201)
 def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    if body.evidence_url and not body.evidence_url.startswith("/uploads/evidence/"):
+        raise HTTPException(status_code=400, detail="Invalid evidence URL.")
     try:
         result = verify_with_cheki(
             body.bank,
@@ -870,6 +910,9 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         amount=amount, hour=datetime.now(timezone.utc).hour,
         account_age_days=365, transactions_24h=0, new_recipient=False, sim_changed=False,
     )
+    verification_details = dict(result.details or {})
+    if body.evidence_url:
+        verification_details["evidence_url"] = body.evidence_url
     score = min(100, max(assessment.score, extra_points))
     level = "low" if score < 30 else "medium" if score < 60 else "high"
     action = "allow" if score < 30 else "step_up" if score < 60 else "hold" if score < 80 else "block"
@@ -877,7 +920,7 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         user_id=user.id, kind="receipt", provider=body.bank, reference=body.reference,
         amount=amount, verification_status="verified" if verified else "unverified",
         risk_score=score, model_score=assessment.model_score, risk_level=level, action=action,
-        reasons=reasons + assessment.reasons, verification_details=result.details,
+        reasons=reasons + assessment.reasons, verification_details=verification_details,
         review_status="Open",
     )
     db.add(item); db.commit(); db.refresh(item)

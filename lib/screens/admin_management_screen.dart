@@ -4,7 +4,6 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../l10n.dart';
 import '../services/backend_api.dart';
-import 'package:intl/intl.dart';
 
 class AdminManagementScreen extends StatefulWidget {
   const AdminManagementScreen({super.key});
@@ -15,7 +14,6 @@ class AdminManagementScreen extends StatefulWidget {
 
 class _AdminManagementScreenState extends State<AdminManagementScreen> {
   bool _loading = true;
-  List<Map<String, dynamic>> _users = [];
   List<Map<String, dynamic>> _videos = [];
 
   final _titleController = TextEditingController();
@@ -36,13 +34,9 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
   Future<void> _refreshData() async {
     setState(() => _loading = true);
     try {
-      final results = await Future.wait([
-        BackendApi.instance.listUsers(),
-        BackendApi.instance.listEducation(),
-      ]);
+      final videos = await BackendApi.instance.listEducation();
       setState(() {
-        _users = results[0];
-        _videos = results[1];
+        _videos = videos;
         _loading = false;
       });
     } catch (e) {
@@ -366,7 +360,7 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
-      length: 2,
+      length: 1,
       child: Scaffold(
         appBar: AppBar(
           title: Text(L.t('admin_panel')),
@@ -375,7 +369,6 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
           ],
           bottom: TabBar(
             tabs: [
-              Tab(icon: Icon(Icons.people), text: L.t('users')),
               Tab(icon: Icon(Icons.school_outlined), text: L.t('education')),
             ],
           ),
@@ -384,27 +377,6 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
             ? const Center(child: CircularProgressIndicator())
             : TabBarView(
                 children: [
-                  // USERS TAB
-                  ListView.builder(
-                    itemCount: _users.length,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    itemBuilder: (context, index) {
-                      final user = _users[index];
-                      return ListTile(
-                        leading: const CircleAvatar(child: Icon(Icons.person)),
-                        title: Text(user['email'] ?? L.t('user_role')),
-                        subtitle: Text(
-                          '${L.t('role')}: ${user['role'] == 'admin' ? L.t('admin_role') : L.t('user_role')}',
-                        ),
-                        trailing: Text(
-                            DateFormat.yMMMd()
-                                .format(DateTime.parse(user['created_at'])),
-                            style: const TextStyle(fontSize: 10)),
-                      );
-                    },
-                  ),
-
-                  // VIDEOS TAB
                   SingleChildScrollView(
                     padding: const EdgeInsets.all(20),
                     child: Column(
