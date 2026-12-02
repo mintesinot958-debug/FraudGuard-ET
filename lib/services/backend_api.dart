@@ -276,6 +276,64 @@ class BackendApi {
     }) as Map<String, dynamic>;
   }
 
+  Future<Map<String, dynamic>> analyzeSms({
+    required String body,
+    String? sender,
+    DateTime? receivedAt,
+  }) async {
+    return await _request('POST', '/transactions/sms', body: {
+      'body': body,
+      if (sender != null && sender.isNotEmpty) 'sender': sender,
+      if (receivedAt != null) 'received_at': receivedAt.toUtc().toIso8601String(),
+    }) as Map<String, dynamic>;
+  }
+
+  Future<List<Map<String, dynamic>>> availableProviders() async {
+    final data = await _request('GET', '/providers/available') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<List<Map<String, dynamic>>> apiProviders() async {
+    final data = await _request('GET', '/admin/api-providers') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> saveApiProvider(
+      Map<String, Object?> body, {int? id}) async {
+    return await _request(id == null ? 'POST' : 'PATCH',
+      id == null ? '/admin/api-providers' : '/admin/api-providers/$id', body: body,
+    ) as Map<String, dynamic>;
+  }
+
+  Future<void> deleteApiProvider(int id) async {
+    await _request('DELETE', '/admin/api-providers/$id');
+  }
+
+  Future<Map<String, dynamic>> testApiProvider(int id) async {
+    return await _request('POST', '/admin/api-providers/$id/test', body: {})
+        as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> apiProviderStats() async {
+    return await _request('GET', '/admin/api-provider-stats')
+        as Map<String, dynamic>;
+  }
+
+  Future<List<Map<String, dynamic>>> apiVerificationHistory({
+    int? providerId, String? status, DateTime? dateFrom, DateTime? dateTo,
+  }) async {
+    final query = <String, String>{
+      if (providerId != null) 'provider_id': '$providerId',
+      if (status != null && status.isNotEmpty) 'status': status,
+      if (dateFrom != null) 'date_from': dateFrom.toUtc().toIso8601String(),
+      if (dateTo != null) 'date_to': dateTo.toUtc().toIso8601String(),
+    };
+    final suffix = query.isEmpty ? '' : '?${Uri(queryParameters: query).query}';
+    final data = await _request('GET', '/admin/api-verifications$suffix')
+        as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
   Future<List<Map<String, dynamic>>> listUsers() async {
     final data = await _request('GET', '/admin/users') as List<dynamic>;
     return data.cast<Map<String, dynamic>>();

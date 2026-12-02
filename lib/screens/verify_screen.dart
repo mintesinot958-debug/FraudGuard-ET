@@ -32,7 +32,36 @@ class _VerifyScreenState extends State<VerifyScreen> {
   @override
   void initState() {
     super.initState();
-    _banksFuture = BackendApi.instance.chekiBanks();
+    _banksFuture = _loadProviderChoices();
+  }
+
+  Future<List<Map<String, dynamic>>> _loadProviderChoices() async {
+    List<Map<String, dynamic>> choices = [];
+    try {
+      choices = await BackendApi.instance.chekiBanks();
+    } catch (_) {
+      // Registered providers remain usable if the legacy directory is offline.
+    }
+    try {
+      final dynamicProviders = await BackendApi.instance.availableProviders();
+      for (final provider in dynamicProviders) {
+        final choice = <String, dynamic>{
+          'id': provider['id'],
+          'name': provider['name'],
+          'status': 'live',
+          'formats': const ['registered_api'],
+        };
+        final existing = choices.indexWhere((item) => item['id'] == provider['id']);
+        if (existing < 0) {
+          choices.add(choice);
+        } else {
+          choices[existing] = choice;
+        }
+      }
+    } catch (_) {
+      // Keep showing legacy providers while provider registry is unavailable.
+    }
+    return choices;
   }
 
   @override
@@ -51,7 +80,7 @@ class _VerifyScreenState extends State<VerifyScreen> {
   }
 
   void _reloadBanks() {
-    setState(() => _banksFuture = BackendApi.instance.chekiBanks());
+    setState(() => _banksFuture = _loadProviderChoices());
   }
 
   Future<void> _openOfficialReceipt(String url) async {
@@ -203,7 +232,17 @@ class _VerifyScreenState extends State<VerifyScreen> {
         qrData: qrData.text.trim(),
         evidenceUrl: evidenceUrl,
       );
-      if (mounted) setState(() => res = result);
+      if (mounted) {
+        setState(() => res = result);
+        final score = (result['risk_score'] as num?)?.toInt() ?? 0;
+        final details = result['verification_details'] as Map<String, dynamic>?;
+        final triggered = details?['triggered_rules'] as List<dynamic>? ?? const [];
+        if (score >= 20 || triggered.isNotEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Suspicious payment activity detected (risk $score/100). Review the triggered rules below.')),
+          );
+        }
+      }
     } on ApiException catch (error) {
       _snack(error.message);
     } on FormatException {
@@ -223,12 +262,20 @@ class _VerifyScreenState extends State<VerifyScreen> {
     final riskScore = r == null ? 0 : (r['risk_score'] as num).toInt();
     final verificationDetails =
         r?['verification_details'] as Map<String, dynamic>? ?? {};
+    final externalStatus = verificationDetails['verification_status'] as String?;
 
     final (label, color) = r == null
         ? ('', Colors.grey)
         : (
-            verified ? L.t('verified') : L.t('unverified'),
-            verified ? Colors.green : Colors.red
+            verified
+                ? L.t('verified')
+                : switch (externalStatus) {
+                    'pending' => 'Pending at provider',
+                    'unable_to_verify' => 'Unable to verify externally',
+                    'connection_error' => 'Provider connection error',
+                    _ => L.t('unverified'),
+                  },
+            verified ? Colors.green : externalStatus == 'pending' ? Colors.orange : Colors.red
           );
     final reasons = r == null
         ? <String>[]

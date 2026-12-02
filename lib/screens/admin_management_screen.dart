@@ -4,6 +4,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../l10n.dart';
 import '../services/backend_api.dart';
+import 'api_provider_management_screen.dart';
 
 class AdminManagementScreen extends StatefulWidget {
   const AdminManagementScreen({super.key});
@@ -360,7 +361,7 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
-      length: 1,
+      length: 2,
       child: Scaffold(
         appBar: AppBar(
           title: Text(L.t('admin_panel')),
@@ -369,6 +370,7 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
           ],
           bottom: TabBar(
             tabs: [
+              const Tab(icon: Icon(Icons.hub_outlined), text: 'API Providers'),
               Tab(icon: Icon(Icons.school_outlined), text: L.t('education')),
             ],
           ),
@@ -377,6 +379,7 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
             ? const Center(child: CircularProgressIndicator())
             : TabBarView(
                 children: [
+                  const ApiProviderManagementScreen(),
                   SingleChildScrollView(
                     padding: const EdgeInsets.all(20),
                     child: Column(

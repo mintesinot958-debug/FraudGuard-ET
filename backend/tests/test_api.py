@@ -76,6 +76,134 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["role"], "user")
 
+    def test_sms_rules_are_persisted_and_duplicate_submission_is_idempotent(self) -> None:
+        token = self.register("sms-rules@example.com")
+        headers = {"Authorization": f"Bearer {token}"}
+        body = {
+            "sender": "Unknown Sender",
+            "body": "Urgent! Share your OTP at https://bit.ly/payment",
+            "received_at": "2026-12-02T12:30:00Z",
+        }
+        first = self.client.post("/transactions/sms", headers=headers, json=body)
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertEqual(first.json()["risk_level"], "high")
+        triggered = first.json()["verification_details"]["triggered_rules"]
+        self.assertEqual({rule["rule_id"] for rule in triggered}, {"R09", "R10", "R12"})
+
+        duplicate = self.client.post("/transactions/sms", headers=headers, json=body)
+        self.assertEqual(duplicate.status_code, 201, duplicate.text)
+        self.assertEqual(duplicate.json()["id"], first.json()["id"])
+        history = self.client.get("/transactions", headers=headers)
+        sms_events = [item for item in history.json() if item["kind"] == "sms"]
+        self.assertEqual(len(sms_events), 1)
+
+    def test_velocity_failed_attempt_duplicate_reference_and_receipt_validation_rules(self) -> None:
+        from app.cheki import ChekiResult
+
+        token = self.register("db-rule-counts@example.com")
+        headers = {"Authorization": f"Bearer {token}"}
+        transfer = {
+            "amount": 100,
+            "hour": 12,
+            "account_age_days": 100,
+            "transactions_24h": 0,
+        }
+        for _ in range(10):
+            response = self.client.post("/transactions/score", headers=headers, json=transfer)
+            self.assertEqual(response.status_code, 201, response.text)
+        eleventh = self.client.post("/transactions/score", headers=headers, json=transfer)
+        self.assertIn("R07", {rule["rule_id"] for rule in eleventh.json()["verification_details"]["triggered_rules"]})
+
+        failed_result = ChekiResult(False, False, True, 100, {}, ["Provider did not confirm the payment."])
+        with patch("app.main.verify_with_cheki", return_value=failed_result):
+            for index in range(3):
+                failed = self.client.post(
+                    "/transactions/verify", headers=headers,
+                    json={"bank": "cbe", "reference": f"FAILED-{index}"},
+                )
+                self.assertEqual(failed.status_code, 201, failed.text)
+            fourth = self.client.post(
+                "/transactions/verify", headers=headers,
+                json={"bank": "cbe", "reference": "FAILED-FOURTH"},
+            )
+        self.assertIn("R20", {rule["rule_id"] for rule in fourth.json()["verification_details"]["triggered_rules"]})
+
+        verified_result = ChekiResult(True, False, True, 500, {}, ["Confirmed."])
+        with patch("app.main.verify_with_cheki", return_value=verified_result):
+            first = self.client.post("/transactions/verify", headers=headers,
+                                     json={"bank": "cbe", "reference": "DUPLICATE-REF", "amount": 500})
+            duplicate = self.client.post("/transactions/verify", headers=headers,
+                                         json={"bank": "cbe", "reference": "DUPLICATE-REF", "amount": 450})
+            incomplete = self.client.post("/transactions/verify", headers=headers,
+                                          json={"bank": "cbe", "amount": 500})
+        self.assertEqual(first.status_code, 201)
+        duplicate_rules = {rule["rule_id"] for rule in duplicate.json()["verification_details"]["triggered_rules"]}
+        self.assertIn("R04", duplicate_rules)
+        self.assertIn("R16", duplicate_rules)
+        self.assertIn("R17", {rule["rule_id"] for rule in incomplete.json()["verification_details"]["triggered_rules"]})
+
+    def test_admin_provider_registry_secrets_connector_and_verification_history(self) -> None:
+        from dataclasses import replace
+        from app.provider_connector import ConnectorResult
+        from app.config import settings as current_settings
+
+        with patch("app.main.settings", replace(current_settings, admin_emails=frozenset({"api-provider-admin@example.com"}))):
+            admin_token = self.register("api-provider-admin@example.com")
+        user_token = self.register("dynamic-provider-user@example.com")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+        body = {
+            "name": "Mock Bank",
+            "provider_type": "bank",
+            "base_url": "https://mock-provider.example",
+            "verification_endpoint": "/v1/verify",
+            "api_key": "private-test-key",
+            "auth_type": "api_key",
+            "api_key_header": "X-Test-Key",
+            "request_method": "POST",
+            "request_format": "JSON",
+            "request_mapping": {"reference": "transactionId", "amount": "amount"},
+            "response_mapping": {"status": "status", "reference": "reference", "amount": "amount"},
+            "timeout_seconds": 5,
+            "active": True,
+        }
+        forbidden = self.client.post("/admin/api-providers", headers=user_headers, json=body)
+        self.assertEqual(forbidden.status_code, 403)
+        created = self.client.post("/admin/api-providers", headers=admin_headers, json=body)
+        self.assertEqual(created.status_code, 201, created.text)
+        provider = created.json()
+        self.assertEqual(provider["slug"], "mock-bank")
+        self.assertTrue(provider["has_api_key"])
+        self.assertNotIn("private-test-key", created.text)
+
+        from app.database import SessionLocal
+        from app.models import APIProvider, ProviderCredential
+        with SessionLocal() as db:
+            item = db.get(APIProvider, provider["id"])
+            credential = db.query(ProviderCredential).filter_by(provider_id=item.id).one()
+            self.assertNotEqual(credential.api_key_encrypted, "private-test-key")
+
+        available = self.client.get("/providers/available")
+        self.assertIn("mock-bank", [item["id"] for item in available.json()])
+        with patch("app.main.test_provider_connection", return_value=("reachable", 200, "Endpoint responded; transaction not checked.")):
+            tested = self.client.post(f"/admin/api-providers/{provider['id']}/test", headers=admin_headers)
+        self.assertEqual(tested.json()["status"], "reachable")
+        refreshed = self.client.get("/admin/api-providers", headers=admin_headers).json()[0]
+        self.assertEqual(refreshed["connection_status"], "reachable_unverified")
+
+        with patch("app.main.verify_provider_transaction", return_value=ConnectorResult(
+            "verified", 200, 100, {"provider_reference": "DYNAMIC-1"}, "Provider confirmed the transaction."
+        )) as verify:
+            result = self.client.post("/transactions/verify", headers=user_headers, json={
+                "bank": "mock-bank", "reference": "DYNAMIC-1", "amount": 100,
+            })
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertEqual(result.json()["verification_status"], "verified")
+        verify.assert_called_once()
+        history = self.client.get("/admin/api-verifications?provider_id=" + str(provider["id"]), headers=admin_headers)
+        self.assertEqual(history.status_code, 200, history.text)
+        self.assertEqual(history.json()[0]["status"], "verified")
+
     @patch("app.main.verify_with_cheki")
     def test_geo_blocked_receipt_is_not_marked_verified(self, verify) -> None:
         from app.cheki import ChekiResult

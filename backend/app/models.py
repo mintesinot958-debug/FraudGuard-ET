@@ -104,3 +104,54 @@ class ExpectedPayment(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, index=True
     )
+
+
+class APIProvider(Base):
+    __tablename__ = "api_providers"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    slug: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    provider_type: Mapped[str] = mapped_column(String(30))
+    base_url: Mapped[str] = mapped_column(String(500))
+    verification_endpoint: Mapped[str] = mapped_column(String(300))
+    token_endpoint: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    auth_type: Mapped[str] = mapped_column(String(20), default="none")
+    api_key_header: Mapped[str] = mapped_column(String(100), default="X-API-Key")
+    request_method: Mapped[str] = mapped_column(String(8), default="POST")
+    request_format: Mapped[str] = mapped_column(String(8), default="JSON")
+    request_mapping: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)
+    response_mapping: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, default=10)
+    active: Mapped[bool] = mapped_column(default=False)
+    connection_status: Mapped[str] = mapped_column(String(30), default="not_tested")
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    credential: Mapped["ProviderCredential | None"] = relationship(
+        back_populates="provider", cascade="all, delete-orphan", uselist=False
+    )
+
+
+class ProviderCredential(Base):
+    __tablename__ = "provider_credentials"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    provider_id: Mapped[int] = mapped_column(ForeignKey("api_providers.id", ondelete="CASCADE"), unique=True)
+    api_key_encrypted: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    api_secret_encrypted: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    provider: Mapped[APIProvider] = relationship(back_populates="credential")
+
+
+class APIVerificationHistory(Base):
+    __tablename__ = "api_verification_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    provider_id: Mapped[int | None] = mapped_column(ForeignKey("api_providers.id", ondelete="SET NULL"), nullable=True, index=True)
+    provider_name: Mapped[str] = mapped_column(String(100))
+    transaction_reference: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_details: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)

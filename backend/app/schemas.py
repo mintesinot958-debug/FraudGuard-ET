@@ -35,9 +35,9 @@ class AuthResponse(BaseModel):
 
 
 class ReceiptSubmission(BaseModel):
-    bank: str = Field(min_length=1, max_length=40, pattern=r"^[a-z0-9-]+$")
+    bank: str | None = Field(default=None, min_length=1, max_length=40, pattern=r"^[a-z0-9-]+$")
     reference: str | None = Field(default=None, max_length=2048)
-    amount: float | None = Field(default=None, gt=0, le=100_000_000)
+    amount: float | None = None
     account_number: str | None = Field(default=None, max_length=64)
     phone_number: str | None = Field(default=None, max_length=32)
     qr_data: str | None = Field(default=None, max_length=8192)
@@ -45,12 +45,98 @@ class ReceiptSubmission(BaseModel):
 
 
 class TransferSubmission(BaseModel):
-    amount: float = Field(gt=0, le=100_000_000)
+    amount: float
     hour: int = Field(ge=0, le=23)
     account_age_days: int = Field(ge=0, le=100_000)
     transactions_24h: int = Field(ge=0, le=100_000)
     new_recipient: bool = False
     sim_changed: bool = False
+
+
+class SmsSubmission(BaseModel):
+    sender: str | None = Field(default=None, max_length=200)
+    body: str = Field(min_length=1, max_length=10000)
+    received_at: datetime | None = None
+
+    @field_validator("sender", "body", mode="before")
+    @classmethod
+    def strip_sms_text(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class APIProviderSubmission(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    provider_type: Literal["bank", "mobile_money", "payment_gateway"]
+    base_url: str = Field(min_length=10, max_length=500)
+    verification_endpoint: str = Field(min_length=1, max_length=300)
+    token_endpoint: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=1000)
+    api_secret: str | None = Field(default=None, max_length=1000)
+    auth_type: Literal["none", "api_key", "bearer_token", "oauth2"] = "none"
+    api_key_header: str = Field(default="X-API-Key", min_length=1, max_length=100)
+    request_method: Literal["GET", "POST"] = "POST"
+    request_format: Literal["JSON", "XML"] = "JSON"
+    request_mapping: dict[str, str] = Field(default_factory=dict, max_length=20)
+    response_mapping: dict[str, str] = Field(default_factory=dict, max_length=20)
+    timeout_seconds: int = Field(default=10, ge=2, le=30)
+    active: bool = False
+
+    @field_validator("name", "base_url", "verification_endpoint", mode="before")
+    @classmethod
+    def strip_provider_text(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class APIProviderResponse(BaseModel):
+    id: int
+    slug: str
+    name: str
+    provider_type: str
+    base_url: str
+    verification_endpoint: str
+    token_endpoint: str | None
+    auth_type: str
+    api_key_header: str
+    request_method: str
+    request_format: str
+    request_mapping: dict[str, str]
+    response_mapping: dict[str, str]
+    timeout_seconds: int
+    active: bool
+    connection_status: str
+    last_tested_at: datetime | None
+    has_api_key: bool
+    has_api_secret: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class APIProviderAvailable(BaseModel):
+    id: str
+    name: str
+    provider_type: str
+
+
+class ProviderConnectionTest(BaseModel):
+    status: Literal["reachable", "authentication_failed", "timeout", "connection_error", "unsupported_response"]
+    response_status: int | None = None
+    message: str
+
+
+class ProviderVerificationHistoryResponse(BaseModel):
+    id: int
+    provider_id: int | None
+    provider_name: str
+    transaction_reference: str | None
+    status: str
+    response_status: int | None
+    error_details: str | None
+    user_id: int
+    requested_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TransactionResponse(BaseModel):

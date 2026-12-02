@@ -5,6 +5,7 @@ import os
 import secrets
 import smtplib
 import shutil
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -28,10 +29,17 @@ from sqlalchemy import delete, func, inspect, select, text, update
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
-from .cheki import ChekiError, get_banks, verify_with_cheki
+from .cheki import ChekiError, ChekiResult, get_banks, verify_with_cheki
 from .config import settings
 from .database import Base, engine, get_db
 from .fraud import RiskAssessment, fraud_scorer
+from .rule_engine import classify as classify_rules, payment_rules, receipt_rules, sms_rules
+from .provider_connector import (
+    encrypt_secret,
+    test_connection as test_provider_connection,
+    validate_provider_urls,
+    verify_transaction as verify_provider_transaction,
+)
 from .models import (
     CommunityReport,
     ExpectedPayment,
@@ -39,6 +47,9 @@ from .models import (
     User,
     EducationContent,
     PasswordResetToken,
+    APIProvider,
+    ProviderCredential,
+    APIVerificationHistory,
 )
 from .schemas import (
     AuthResponse,
@@ -59,6 +70,12 @@ from .schemas import (
     EducationUpdate,
     PasswordResetComplete,
     PasswordResetRequest,
+    SmsSubmission,
+    APIProviderSubmission,
+    APIProviderResponse,
+    APIProviderAvailable,
+    ProviderConnectionTest,
+    ProviderVerificationHistoryResponse,
 )
 from .security import (
     create_access_token,
@@ -842,6 +859,157 @@ def auth_me(user: User = Depends(get_current_user)):
     return user
 
 
+def _provider_slug(name: str) -> str:
+    value = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:32].strip("-")
+    return value or f"provider-{hashlib.sha256(name.encode()).hexdigest()[:10]}"
+
+
+def _provider_response(item: APIProvider) -> APIProviderResponse:
+    credential = item.credential
+    return APIProviderResponse(
+        id=item.id, slug=item.slug, name=item.name, provider_type=item.provider_type,
+        base_url=item.base_url, verification_endpoint=item.verification_endpoint,
+        token_endpoint=item.token_endpoint, auth_type=item.auth_type,
+        api_key_header=item.api_key_header, request_method=item.request_method,
+        request_format=item.request_format, request_mapping=item.request_mapping or {},
+        response_mapping=item.response_mapping or {}, timeout_seconds=item.timeout_seconds,
+        active=item.active, connection_status=item.connection_status,
+        last_tested_at=item.last_tested_at,
+        has_api_key=bool(credential and credential.api_key_encrypted),
+        has_api_secret=bool(credential and credential.api_secret_encrypted),
+        created_at=item.created_at, updated_at=item.updated_at,
+    )
+
+
+def _validate_provider_payload(payload: APIProviderSubmission, *, has_key: bool, has_secret: bool) -> None:
+    try:
+        validate_provider_urls(payload.base_url, payload.verification_endpoint, payload.token_endpoint)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if payload.active and not payload.response_mapping.get("status"):
+        raise HTTPException(status_code=422, detail="Active providers must map a response status field.")
+    if payload.auth_type in {"api_key", "bearer_token"} and payload.active and not has_key:
+        raise HTTPException(status_code=422, detail="Active providers need an API key or bearer token.")
+    if payload.auth_type == "oauth2" and payload.active and not (payload.token_endpoint and has_key and has_secret):
+        raise HTTPException(status_code=422, detail="Active OAuth2 providers need a token endpoint, client ID, and client secret.")
+    allowed_fields = {"reference", "amount", "account_number", "phone_number", "qr_data"}
+    if any(key not in allowed_fields or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value)
+           for key, value in payload.request_mapping.items()):
+        raise HTTPException(status_code=422, detail="Request mapping must map supported FraudGuard fields to safe API field names.")
+    if any(key not in {"status", "reference", "amount", "message"} or not isinstance(value, str)
+           or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", value)
+           for key, value in payload.response_mapping.items()):
+        raise HTTPException(status_code=422, detail="Response mapping supports status, reference, amount, and message paths only.")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,100}", payload.api_key_header):
+        raise HTTPException(status_code=422, detail="API key header name is invalid.")
+
+
+@app.get("/providers/available", response_model=list[APIProviderAvailable])
+def available_providers(db: Session = Depends(get_db)):
+    return [APIProviderAvailable(id=item.slug, name=item.name, provider_type=item.provider_type)
+            for item in db.scalars(select(APIProvider).where(APIProvider.active.is_(True)).order_by(APIProvider.name))]
+
+
+@app.get("/admin/api-providers", response_model=list[APIProviderResponse])
+def admin_list_api_providers(db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    return [_provider_response(item) for item in db.scalars(select(APIProvider).order_by(APIProvider.name))]
+
+
+@app.post("/admin/api-providers", response_model=APIProviderResponse, status_code=201)
+def admin_create_api_provider(body: APIProviderSubmission, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    slug = _provider_slug(body.name)
+    if db.scalar(select(APIProvider.id).where(APIProvider.slug == slug)) is not None:
+        raise HTTPException(status_code=409, detail="A provider with this name already exists.")
+    _validate_provider_payload(body, has_key=bool(body.api_key), has_secret=bool(body.api_secret))
+    data = body.model_dump(exclude={"api_key", "api_secret"})
+    item = APIProvider(slug=slug, **data)
+    if body.api_key or body.api_secret:
+        item.credential = ProviderCredential(
+            api_key_encrypted=encrypt_secret(body.api_key),
+            api_secret_encrypted=encrypt_secret(body.api_secret),
+        )
+    db.add(item); db.commit(); db.refresh(item)
+    return _provider_response(item)
+
+
+@app.patch("/admin/api-providers/{provider_id}", response_model=APIProviderResponse)
+def admin_update_api_provider(provider_id: int, body: APIProviderSubmission, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    item = db.get(APIProvider, provider_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="API provider not found.")
+    has_key = bool(body.api_key) or bool(item.credential and item.credential.api_key_encrypted)
+    has_secret = bool(body.api_secret) or bool(item.credential and item.credential.api_secret_encrypted)
+    _validate_provider_payload(body, has_key=has_key, has_secret=has_secret)
+    for key, value in body.model_dump(exclude={"api_key", "api_secret"}).items():
+        setattr(item, key, value)
+    if body.api_key or body.api_secret:
+        if item.credential is None:
+            item.credential = ProviderCredential()
+        if body.api_key:
+            item.credential.api_key_encrypted = encrypt_secret(body.api_key)
+        if body.api_secret:
+            item.credential.api_secret_encrypted = encrypt_secret(body.api_secret)
+    db.commit(); db.refresh(item)
+    return _provider_response(item)
+
+
+@app.delete("/admin/api-providers/{provider_id}", status_code=204)
+def admin_delete_api_provider(provider_id: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    item = db.get(APIProvider, provider_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="API provider not found.")
+    db.delete(item); db.commit()
+    return None
+
+
+@app.post("/admin/api-providers/{provider_id}/test", response_model=ProviderConnectionTest)
+def admin_test_api_provider(provider_id: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    item = db.get(APIProvider, provider_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="API provider not found.")
+    status_value, response_status, message = test_provider_connection(item, item.credential)
+    item.connection_status = "reachable_unverified" if status_value == "reachable" else status_value
+    item.last_tested_at = datetime.now(timezone.utc)
+    db.commit()
+    return ProviderConnectionTest(status=status_value, response_status=response_status, message=message)
+
+
+@app.get("/admin/api-provider-stats")
+def admin_api_provider_stats(db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    providers = list(db.scalars(select(APIProvider)))
+    history = list(db.scalars(select(APIVerificationHistory)))
+    return {
+        "total_providers": len(providers),
+        "active_providers": sum(item.active for item in providers),
+        "inactive_providers": sum(not item.active for item in providers),
+        "successful_verifications": sum(item.status == "verified" for item in history),
+        "failed_verifications": sum(item.status in {"not_verified", "unable_to_verify", "connection_error"} for item in history),
+        "recent_errors": [
+            {"provider_name": item.provider_name, "status": item.status,
+             "error_details": item.error_details, "requested_at": item.requested_at.isoformat()}
+            for item in sorted((row for row in history if row.error_details), key=lambda row: row.requested_at, reverse=True)[:10]
+        ],
+    }
+
+
+@app.get("/admin/api-verifications", response_model=list[ProviderVerificationHistoryResponse])
+def admin_api_verification_history(
+    provider_id: int | None = None, status_value: str | None = Query(default=None, alias="status"),
+    date_from: datetime | None = None, date_to: datetime | None = None,
+    db: Session = Depends(get_db), _: User = Depends(require_admin),
+):
+    query = select(APIVerificationHistory)
+    if provider_id is not None:
+        query = query.where(APIVerificationHistory.provider_id == provider_id)
+    if status_value:
+        query = query.where(APIVerificationHistory.status == status_value)
+    if date_from:
+        query = query.where(APIVerificationHistory.requested_at >= date_from)
+    if date_to:
+        query = query.where(APIVerificationHistory.requested_at <= date_to)
+    return list(db.scalars(query.order_by(APIVerificationHistory.requested_at.desc()).limit(500)))
+
+
 @app.post("/transactions/evidence", status_code=201)
 async def upload_transaction_evidence(
     evidence: UploadFile = File(...),
@@ -882,23 +1050,90 @@ async def upload_transaction_evidence(
 def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if body.evidence_url and not body.evidence_url.startswith("/uploads/evidence/"):
         raise HTTPException(status_code=400, detail="Invalid evidence URL.")
+    tx_reference = body.reference
+    has_receipt_identifier = bool(body.reference or body.qr_data)
+    dynamic_provider = db.scalar(select(APIProvider).where(APIProvider.slug == body.bank)) if body.bank else None
+    provider_display_name = dynamic_provider.name if dynamic_provider else body.bank
+    if tx_reference and body.bank and body.amount is not None:
+        same_event = db.scalar(select(Transaction).where(
+            Transaction.user_id == user.id, Transaction.kind == "receipt",
+            Transaction.provider == provider_display_name, Transaction.reference == tx_reference,
+            Transaction.amount == body.amount,
+        ).order_by(Transaction.created_at.desc()).limit(1))
+        if same_event and (not body.evidence_url or (same_event.verification_details or {}).get("evidence_url") == body.evidence_url):
+            return same_event
+    qr_data_hash = hashlib.sha256(body.qr_data.encode()).hexdigest() if body.qr_data else None
+    if qr_data_hash and body.bank and body.amount is not None:
+        prior_qr_rows = db.scalars(select(Transaction).where(
+            Transaction.user_id == user.id, Transaction.kind == "receipt",
+            Transaction.provider == provider_display_name, Transaction.reference.is_(None),
+            Transaction.amount == body.amount,
+        ))
+        same_qr = next((row for row in prior_qr_rows
+                        if (row.verification_details or {}).get("qr_data_sha256") == qr_data_hash), None)
+        if same_qr and (not body.evidence_url or (same_qr.verification_details or {}).get("evidence_url") == body.evidence_url):
+            return same_qr
+    provider_history = None
     try:
-        result = verify_with_cheki(
-            body.bank,
-            body.reference,
-            account_number=body.account_number,
-            phone_number=body.phone_number,
-            qr_data=body.qr_data,
-        )
+        if dynamic_provider:
+            if not dynamic_provider.active:
+                from .provider_connector import ConnectorResult
+                connector_result = ConnectorResult("unable_to_verify", None, None, {}, "This provider is inactive in FraudGuard.")
+            elif not has_receipt_identifier:
+                from .provider_connector import ConnectorResult
+                connector_result = ConnectorResult("unable_to_verify", None, None, {}, "Enter a transaction reference or QR data for verification.")
+            else:
+                connector_result = verify_provider_transaction(
+                    dynamic_provider, dynamic_provider.credential, reference=body.reference,
+                    amount=body.amount, account_number=body.account_number,
+                    phone_number=body.phone_number, qr_data=body.qr_data,
+                )
+            result = ChekiResult(
+                connector_result.status == "verified", False,
+                connector_result.status == "verified", connector_result.amount,
+                {**connector_result.details, "verification_status": connector_result.status,
+                 "provider_id": dynamic_provider.id}, [connector_result.message],
+            )
+            provider_history = APIVerificationHistory(
+                provider_id=dynamic_provider.id, provider_name=dynamic_provider.name,
+                transaction_reference=tx_reference, status=connector_result.status,
+                response_status=connector_result.response_status,
+                error_details=connector_result.message if connector_result.status in {
+                    "not_verified", "unable_to_verify", "connection_error"
+                } else None,
+                user_id=user.id,
+            )
+        elif body.bank:
+            result = verify_with_cheki(
+                body.bank,
+                body.reference,
+                account_number=body.account_number,
+                phone_number=body.phone_number,
+                qr_data=body.qr_data,
+            )
+        else:
+            result = ChekiResult(False, False, False, None, {}, ["A provider is required to verify this receipt."])
     except ChekiError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        fallback_status = "connection_error" if exc.status_code == 429 or exc.status_code >= 500 else "unable_to_verify"
+        fallback_message = (
+            f"No direct API configuration is registered for this provider and the existing verifier could not confirm it: {exc}"
+        )
+        result = ChekiResult(False, False, False, None,
+            {"verification_status": fallback_status}, [fallback_message])
+        provider_history = APIVerificationHistory(
+            provider_id=None, provider_name=provider_display_name or "Unspecified provider",
+            transaction_reference=tx_reference, status=fallback_status,
+            response_status=exc.status_code, error_details=fallback_message[:1000], user_id=user.id,
+        )
 
     amount = float(result.amount if result.amount is not None else (body.amount or 0.0))
     verified = bool(result.verified) and not result.decoded_only
     reasons = list(result.reasons)
     extra_points = 0
+    entered_amount_mismatch = False
     if body.amount is not None and result.amount is not None and abs(body.amount - result.amount) > 0.01:
         verified = False
+        entered_amount_mismatch = True
         extra_points = 80
         reasons.append(
             f"Amount mismatch: you entered ETB {body.amount:,.2f} but the bank record shows ETB {result.amount:,.2f}."
@@ -913,14 +1148,54 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
     verification_details = dict(result.details or {})
     if body.evidence_url:
         verification_details["evidence_url"] = body.evidence_url
-    score = min(100, max(assessment.score, extra_points))
-    level = "low" if score < 30 else "medium" if score < 60 else "high"
-    action = "allow" if score < 30 else "step_up" if score < 60 else "hold" if score < 80 else "block"
+    if qr_data_hash:
+        verification_details["qr_data_sha256"] = qr_data_hash
+    window_start = datetime.now(timezone.utc) - timedelta(hours=int(os.getenv("FRAUD_WINDOW_HOURS", "24")))
+    recent = list(db.scalars(select(Transaction).where(
+        Transaction.user_id == user.id, Transaction.kind.in_(["receipt", "transfer"]),
+        Transaction.created_at >= window_start)))
+    history = list(db.scalars(select(Transaction).where(Transaction.kind == "receipt")))
+    duplicate_ref = bool(tx_reference and any(
+        t.provider == provider_display_name and t.reference == tx_reference for t in history))
+    image_hash = None
+    if body.evidence_url:
+        path = os.path.join(EVIDENCE_UPLOAD_DIR, os.path.basename(body.evidence_url))
+        if os.path.isfile(path):
+            with open(path, "rb") as image_file:
+                image_hash = hashlib.sha256(image_file.read()).hexdigest()
+    duplicate_hash = bool(image_hash and any((t.verification_details or {}).get("receipt_sha256") == image_hash for t in history))
+    findings = payment_rules(provider=body.bank, reference=body.reference or ("QR data supplied" if body.qr_data else None), amount=amount,
+        existing_duplicate=duplicate_ref, velocity=len(recent),
+        failed_attempts=sum(t.verification_status == "unverified" for t in recent))
+    findings += receipt_rules(image_hash=image_hash, duplicate_hash=duplicate_hash,
+        entered_amount=body.amount, actual_amount=amount,
+        required_missing=(["provider"] if not body.bank else []) + (["transaction reference or QR data"] if not has_receipt_identifier else []) + (["valid transaction amount"] if amount <= 0 else []))
+    score, level, action = classify_rules(findings, max(extra_points, assessment.score if not findings else 0))
+    verification_details["triggered_rules"] = [f.as_dict() for f in findings]
+    verification_details["recommended_action"] = action
+    if provider_history is None:
+        legacy_status = "verified" if verified else "not_verified" if entered_amount_mismatch else "unable_to_verify"
+        verification_details["verification_status"] = legacy_status
+        provider_history = APIVerificationHistory(
+            provider_id=None, provider_name=provider_display_name or "Unspecified provider",
+            transaction_reference=tx_reference, status=legacy_status,
+            response_status=None,
+            error_details=(reasons[0][:1000] if reasons and legacy_status != "verified" else None),
+            user_id=user.id,
+        )
+    if image_hash:
+        verification_details["receipt_sha256"] = image_hash
+    db.add(provider_history)
+    standard_status = verification_details.get("verification_status")
+    # Preserve the established transaction status contract for legacy Cheki callers;
+    # registered connectors expose their richer normalized status directly.
+    verification_status = (standard_status if dynamic_provider and standard_status
+                           else "verified" if verified else "unverified")
     item = Transaction(
-        user_id=user.id, kind="receipt", provider=body.bank, reference=body.reference,
-        amount=amount, verification_status="verified" if verified else "unverified",
+        user_id=user.id, kind="receipt", provider=provider_display_name, reference=tx_reference,
+        amount=amount, verification_status=verification_status,
         risk_score=score, model_score=assessment.model_score, risk_level=level, action=action,
-        reasons=reasons + assessment.reasons, verification_details=verification_details,
+        reasons=reasons + assessment.reasons + [f"{f.rule_id}: {f.explanation}" for f in findings], verification_details=verification_details,
         review_status="Open",
     )
     db.add(item); db.commit(); db.refresh(item)
@@ -934,17 +1209,43 @@ def score_transfer(body: TransferSubmission, db: Session = Depends(get_db), user
         transactions_24h=body.transactions_24h, new_recipient=body.new_recipient,
         sim_changed=body.sim_changed,
     )
-    score = assessment.score
+    window_start = datetime.now(timezone.utc) - timedelta(hours=int(os.getenv("FRAUD_WINDOW_HOURS", "24")))
+    recent = list(db.scalars(select(Transaction).where(
+        Transaction.user_id == user.id, Transaction.kind.in_(["receipt", "transfer"]),
+        Transaction.created_at >= window_start)))
+    findings = payment_rules(provider="transfer", reference=None, amount=body.amount,
+        existing_duplicate=False, velocity=len(recent),
+        failed_attempts=sum(t.verification_status == "unverified" for t in recent))
+    findings = [f for f in findings if f.rule_id != "R01"]
+    score, level, action = classify_rules(findings, assessment.score)
     if body.new_recipient and body.sim_changed and body.amount >= 50_000:
         score = max(score, 85)
-    level = "low" if score < 30 else "medium" if score < 60 else "high"
-    action = "allow" if score < 30 else "step_up" if score < 60 else "hold" if score < 80 else "block"
+        level, action = "high", "hold"
     item = Transaction(
         user_id=user.id, kind="transfer", provider=None, reference=None, amount=body.amount,
         verification_status="not_applicable", risk_score=score, model_score=assessment.model_score,
-        risk_level=level, action=action, reasons=assessment.reasons, verification_details=None,
+        risk_level=level, action=action, reasons=assessment.reasons + [f"{f.rule_id}: {f.explanation}" for f in findings],
+        verification_details={"triggered_rules": [f.as_dict() for f in findings], "recommended_action": action},
         review_status="Open",
     )
+    db.add(item); db.commit(); db.refresh(item)
+    return item
+
+
+@app.post("/transactions/sms", response_model=TransactionResponse, status_code=201)
+def analyze_submitted_sms(body: SmsSubmission, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    event_hash = hashlib.sha256(f"{body.sender or ''}\n{body.received_at.isoformat() if body.received_at else ''}\n{body.body}".encode()).hexdigest()
+    previous = db.scalar(select(Transaction).where(Transaction.user_id == user.id, Transaction.kind == "sms", Transaction.reference == event_hash))
+    if previous:
+        return previous
+    findings = sms_rules(text=body.body, sender=body.sender)
+    score, level, action = classify_rules(findings)
+    item = Transaction(user_id=user.id, kind="sms", provider=None, reference=event_hash,
+        amount=0, verification_status="not_applicable", risk_score=score, model_score=0,
+        risk_level=level, action=action, reasons=[f"{f.rule_id}: {f.explanation}" for f in findings],
+        verification_details={"sender": body.sender, "triggered_rules": [f.as_dict() for f in findings],
+            "recommended_action": action, "received_at": body.received_at.isoformat() if body.received_at else None},
+        review_status="Open")
     db.add(item); db.commit(); db.refresh(item)
     return item
 
@@ -952,7 +1253,7 @@ def score_transfer(body: TransferSubmission, db: Session = Depends(get_db), user
 @app.get("/admin/alerts", response_model=list[TransactionResponse])
 def admin_alerts(db: Session = Depends(get_db), _: User = Depends(require_admin)):
     return list(db.scalars(
-        select(Transaction).where(Transaction.risk_score >= 30)
+        select(Transaction).where(Transaction.risk_score > 0)
         .order_by(Transaction.created_at.desc()).limit(100)
     ))
 

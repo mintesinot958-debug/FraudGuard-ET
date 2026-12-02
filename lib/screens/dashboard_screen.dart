@@ -120,8 +120,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         int highRiskCount = 0;
 
         for (final item in items) {
-          final type =
-              item['kind'] == 'receipt' ? L.t('receipt') : L.t('transfer');
+          final type = item['kind'] == 'receipt'
+              ? L.t('receipt')
+              : item['kind'] == 'sms'
+                  ? 'SMS'
+                  : L.t('transfer');
           types[type] = (types[type] ?? 0) + 1;
           if ((item['risk_score'] as num) >= 60) {
             highRiskCount++;
