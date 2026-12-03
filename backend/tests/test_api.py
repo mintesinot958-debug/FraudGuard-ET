@@ -311,6 +311,231 @@ class ApiTests(unittest.TestCase):
                 json={"provider_id": cheki_id, "enabled": True},
             )
 
+    def test_admin_can_add_bank_name_provider_and_logo(self) -> None:
+        import base64
+        from dataclasses import replace
+
+        from app.config import settings as current_settings
+        from app.database import SessionLocal
+        from app.main import BANK_LOGO_UPLOAD_DIR
+        from app.models import BankBrand, BankProviderConfig
+        from sqlalchemy import select
+
+        with patch(
+            "app.main.settings",
+            replace(
+                current_settings,
+                admin_emails=frozenset({"bank-branding-admin@example.com"}),
+            ),
+        ):
+            admin_token = self.register("bank-branding-admin@example.com")
+        user_token = self.register("bank-branding-user@example.com")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+        existing = self.client.get(
+            "/admin/bank-provider-configs", headers=admin_headers
+        )
+        self.assertEqual(existing.status_code, 200, existing.text)
+        provider_id = existing.json()[0]["provider_id"]
+        create_body = {
+            "bank_slug": "test-regional-bank",
+            "bank_name": "Test Regional Bank",
+            "provider_id": provider_id,
+            "enabled": True,
+        }
+
+        forbidden = self.client.post(
+            "/admin/bank-provider-configs",
+            headers=user_headers,
+            json=create_body,
+        )
+        self.assertEqual(forbidden.status_code, 403)
+        created = self.client.post(
+            "/admin/bank-provider-configs",
+            headers=admin_headers,
+            json=create_body,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["bank_name"], "Test Regional Bank")
+        duplicate = self.client.post(
+            "/admin/bank-provider-configs",
+            headers=admin_headers,
+            json=create_body,
+        )
+        self.assertEqual(duplicate.status_code, 409)
+
+        updated = self.client.patch(
+            "/admin/bank-provider-configs/test-regional-bank",
+            headers=admin_headers,
+            json={
+                "provider_id": provider_id,
+                "enabled": True,
+                "bank_name": "Updated Regional Bank",
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["bank_name"], "Updated Regional Bank")
+
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jN9sAAAAASUVORK5CYII="
+        )
+        try:
+            uploaded = self.client.post(
+                "/admin/bank-provider-configs/test-regional-bank/logo",
+                headers=admin_headers,
+                files={"logo_file": ("bank.png", png, "image/png")},
+            )
+            self.assertEqual(uploaded.status_code, 200, uploaded.text)
+            logo_url = uploaded.json()["logo_url"]
+            saved_logo = Path(BANK_LOGO_UPLOAD_DIR, logo_url.rsplit("/", 1)[-1])
+            self.assertTrue(saved_logo.is_file())
+            downloaded = self.client.get(logo_url)
+            self.assertEqual(downloaded.status_code, 200, downloaded.text)
+
+            public_banks = self.client.get("/banks/providers")
+            self.assertEqual(public_banks.status_code, 200, public_banks.text)
+            public_bank = next(
+                item
+                for item in public_banks.json()
+                if item["id"] == "test-regional-bank"
+            )
+            self.assertEqual(public_bank["name"], "Updated Regional Bank")
+            self.assertTrue(logo_url.startswith("/uploads/bank-logos/"))
+        finally:
+            if "saved_logo" in locals() and saved_logo.exists():
+                saved_logo.unlink()
+            with SessionLocal() as db:
+                bank = db.scalar(
+                    select(BankProviderConfig).where(
+                        BankProviderConfig.bank_slug == "test-regional-bank"
+                    )
+                )
+                if bank is not None:
+                    db.delete(bank)
+                brand = db.scalar(
+                    select(BankBrand).where(
+                        BankBrand.bank_slug == "test-regional-bank"
+                    )
+                )
+                if brand is not None:
+                    db.delete(brand)
+                db.commit()
+
+    def test_admin_can_add_bank_brand_without_provider(self) -> None:
+        import base64
+        from dataclasses import replace
+
+        from app.config import settings as current_settings
+        from app.database import SessionLocal
+        from app.main import BANK_LOGO_UPLOAD_DIR
+        from app.models import BankBrand, BankProviderConfig
+        from sqlalchemy import select
+
+        with patch(
+            "app.main.settings",
+            replace(
+                current_settings,
+                admin_emails=frozenset({"brand-only-admin@example.com"}),
+            ),
+        ):
+            admin_token = self.register("brand-only-admin@example.com")
+        user_token = self.register("brand-only-user@example.com")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+        create_body = {
+            "bank_slug": "brand-only-bank",
+            "bank_name": "Brand Only Bank",
+        }
+
+        forbidden = self.client.post(
+            "/admin/bank-brands", headers=user_headers, json=create_body
+        )
+        self.assertEqual(forbidden.status_code, 403)
+        created = self.client.post(
+            "/admin/bank-brands", headers=admin_headers, json=create_body
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jN9sAAAAASUVORK5CYII="
+        )
+        saved_logo = None
+        try:
+            uploaded = self.client.post(
+                "/admin/bank-brands/brand-only-bank/logo",
+                headers=admin_headers,
+                files={"logo_file": ("bank.png", png, "image/png")},
+            )
+            self.assertEqual(uploaded.status_code, 200, uploaded.text)
+            logo_url = uploaded.json()["logo_url"]
+            saved_logo = Path(BANK_LOGO_UPLOAD_DIR, logo_url.rsplit("/", 1)[-1])
+            self.assertTrue(saved_logo.is_file())
+
+            updated = self.client.patch(
+                "/admin/bank-brands/brand-only-bank",
+                headers=admin_headers,
+                json={"bank_name": "Updated Brand Only Bank"},
+            )
+            self.assertEqual(updated.status_code, 200, updated.text)
+            self.assertEqual(updated.json()["bank_name"], "Updated Brand Only Bank")
+            self.assertEqual(updated.json()["logo_url"], logo_url)
+
+            brands = self.client.get("/banks/brands")
+            self.assertEqual(brands.status_code, 200, brands.text)
+            public_brand = next(
+                item for item in brands.json() if item["bank_slug"] == "brand-only-bank"
+            )
+            self.assertEqual(
+                public_brand["bank_name"], "Updated Brand Only Bank"
+            )
+            self.assertTrue(public_brand["logo_url"].startswith("/uploads/bank-logos/"))
+            configs = self.client.get(
+                "/admin/bank-provider-configs", headers=admin_headers
+            )
+            self.assertNotIn(
+                "brand-only-bank",
+                {item["bank_slug"] for item in configs.json()},
+            )
+            current_configs = self.client.get(
+                "/admin/bank-provider-configs", headers=admin_headers
+            )
+            provider_id = current_configs.json()[0]["provider_id"]
+            assigned = self.client.post(
+                "/admin/bank-provider-configs",
+                headers=admin_headers,
+                json={
+                    "bank_slug": "brand-only-bank",
+                    "bank_name": "Updated Brand Only Bank",
+                    "provider_id": provider_id,
+                    "enabled": True,
+                },
+            )
+            self.assertEqual(assigned.status_code, 201, assigned.text)
+            choices = self.client.get("/banks/providers")
+            self.assertIn(
+                "brand-only-bank",
+                {item["id"] for item in choices.json()},
+            )
+        finally:
+            if saved_logo is not None and saved_logo.exists():
+                saved_logo.unlink()
+            with SessionLocal() as db:
+                brand = db.scalar(
+                    select(BankBrand).where(
+                        BankBrand.bank_slug == "brand-only-bank"
+                    )
+                )
+                config = db.scalar(
+                    select(BankProviderConfig).where(
+                        BankProviderConfig.bank_slug == "brand-only-bank"
+                    )
+                )
+                if brand is not None:
+                    db.delete(brand)
+                if config is not None:
+                    db.delete(config)
+                db.commit()
+
     @patch("app.main.verify_with_cheki")
     def test_parsed_cheki_receipt_is_not_marked_verified(self, verify) -> None:
         from app.cheki import ChekiResult

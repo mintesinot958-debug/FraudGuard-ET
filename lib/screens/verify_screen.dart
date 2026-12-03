@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -28,11 +29,13 @@ class _VerifyScreenState extends State<VerifyScreen> {
   Uint8List? evidencePreview;
   Map<String, dynamic>? res;
   late Future<List<Map<String, dynamic>>> _banksFuture;
+  late Future<List<Map<String, dynamic>>> _bankBrandsFuture;
 
   @override
   void initState() {
     super.initState();
     _banksFuture = _loadProviderChoices();
+    _bankBrandsFuture = BackendApi.instance.bankBrands();
   }
 
   Future<List<Map<String, dynamic>>> _loadProviderChoices() async {
@@ -46,6 +49,7 @@ class _VerifyScreenState extends State<VerifyScreen> {
                 'status': 'live',
                 'formats': const ['configured_bank_provider'],
                 'provider_name': bank['provider_name'],
+                'logo_url': bank['logo_url'],
               })
           .toList();
       final dynamicProviders = await BackendApi.instance.availableProviders();
@@ -362,7 +366,17 @@ class _VerifyScreenState extends State<VerifyScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 12),
+          FutureBuilder<List<Map<String, dynamic>>>(
+            future: _bankBrandsFuture,
+            builder: (context, snapshot) {
+              if (!snapshot.hasData) return const SizedBox.shrink();
+              final brands = snapshot.data!;
+              if (brands.isEmpty) return const SizedBox.shrink();
+              return _AnimatedBankProviderTicker(providers: brands);
+            },
+          ),
+          const SizedBox(height: 12),
           Card(
             color: theme.colorScheme.primaryContainer.withValues(alpha: 0.3),
             child: InkWell(
@@ -544,6 +558,194 @@ class _VerifyScreenState extends State<VerifyScreen> {
       ),
     );
   }
+}
+
+class _AnimatedBankProviderTicker extends StatefulWidget {
+  final List<Map<String, dynamic>> providers;
+
+  const _AnimatedBankProviderTicker({required this.providers});
+
+  @override
+  State<_AnimatedBankProviderTicker> createState() =>
+      _AnimatedBankProviderTickerState();
+}
+
+class _AnimatedBankProviderTickerState
+    extends State<_AnimatedBankProviderTicker> {
+  int _index = 0;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.providers.length > 1) {
+      _timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (!mounted) return;
+        setState(() => _index = (_index + 1) % widget.providers.length);
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _AnimatedBankProviderTicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.providers.isNotEmpty) {
+      _index %= widget.providers.length;
+    }
+    if (widget.providers.length > 1 && _timer == null) {
+      _timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (!mounted) return;
+        setState(() => _index = (_index + 1) % widget.providers.length);
+      });
+    } else if (widget.providers.length <= 1) {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final provider = widget.providers[_index];
+    final name = provider['bank_name']?.toString() ?? L.t('bank_provider');
+    final bankSlug = provider['bank_slug']?.toString() ?? '';
+    final initials = _bankInitials(bankSlug, name);
+    final logoAsset = _bankLogoAsset(bankSlug, name);
+    final logoUrl = provider['logo_url']?.toString();
+
+    Widget initialsBadge() => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircleAvatar(
+              backgroundColor: theme.colorScheme.primary,
+              child: Text(
+                initials,
+                style: TextStyle(
+                  color: theme.colorScheme.onPrimary,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Flexible(
+              child: Text(
+                name,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleMedium,
+              ),
+            ),
+          ],
+        );
+    final logo = logoUrl != null && logoUrl.isNotEmpty
+        ? Image.network(
+            _providerLogoUrl(logoUrl),
+            width: 168,
+            height: 48,
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => initialsBadge(),
+          )
+        : logoAsset == null
+            ? initialsBadge()
+            : Image.asset(
+                logoAsset,
+                width: 168,
+                height: 48,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => initialsBadge(),
+              );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          L.t('supported_banks_providers'),
+          style: theme.textTheme.labelLarge,
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 68,
+          child: Center(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 550),
+              transitionBuilder: (child, animation) {
+                final slide = Tween<Offset>(
+                  begin: const Offset(0.25, 0),
+                  end: Offset.zero,
+                ).animate(
+                  CurvedAnimation(
+                    parent: animation,
+                    curve: Curves.easeOutCubic,
+                  ),
+                );
+                return FadeTransition(
+                  opacity: animation,
+                  child: SlideTransition(position: slide, child: child),
+                );
+              },
+              child: Container(
+                key: ValueKey(bankSlug.isEmpty ? name : bankSlug),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.primaryContainer.withValues(
+                    alpha: 0.45,
+                  ),
+                  border: Border.all(color: theme.colorScheme.outlineVariant),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: logo,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+String _providerLogoUrl(String path) {
+  final uri = Uri.tryParse(path);
+  if (uri != null && uri.hasScheme) return path;
+  return '${BackendApi.baseUrl}$path';
+}
+
+String? _bankLogoAsset(String id, String name) {
+  if (id.toLowerCase() == 'nib' ||
+      name.toLowerCase().contains('nib international bank')) {
+    return 'assets/bank_logos/nib_international_bank.png';
+  }
+  return null;
+}
+
+String _bankInitials(String id, String name) {
+  final normalizedName = name.toLowerCase();
+  if (id == 'cbe' ||
+      id == 'cbebirr' ||
+      normalizedName.contains('commercial bank of ethiopia')) {
+    return 'CBE';
+  }
+  if (id == 'boa' || normalizedName.contains('bank of abyssinia')) {
+    return 'BOA';
+  }
+
+  final words = name
+      .split(RegExp(r'[^A-Za-z0-9]+'))
+      .where((word) =>
+          word.isNotEmpty &&
+          !const {'of', 'the', 'and'}.contains(word.toLowerCase()))
+      .take(3)
+      .toList();
+  if (words.length == 1) {
+    final word = words.single;
+    return word.substring(0, word.length < 3 ? word.length : 3).toUpperCase();
+  }
+  return words.map((word) => word[0]).join().toUpperCase();
 }
 
 class LiveCameraScanner extends StatefulWidget {

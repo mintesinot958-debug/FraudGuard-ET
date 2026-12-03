@@ -160,17 +160,6 @@ class _MainScreenState extends State<MainScreen> {
                         builder: (_) => const AdminManagementScreen()),
                   ),
                 ),
-              if (isAdmin)
-                IconButton(
-                  icon: const Icon(Icons.hub_outlined),
-                  tooltip: 'API Providers',
-                  onPressed: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => const ApiProviderManagementScreen(),
-                    ),
-                  ),
-                ),
               IconButton(
                 onPressed: widget.onToggleTheme,
                 icon: Icon(widget.themeMode == ThemeMode.light
@@ -191,10 +180,21 @@ class _MainScreenState extends State<MainScreen> {
           body: IndexedStack(index: tab, children: pages),
           bottomNavigationBar: NavigationBar(
             selectedIndex: tab,
-            onDestinationSelected: (i) => setState(() {
-              tab = i;
-              if (i == 4) _dashboardKey = UniqueKey();
-            }),
+            onDestinationSelected: (i) {
+              if (isAdmin && i == pages.length) {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const ApiProviderManagementScreen(),
+                  ),
+                );
+                return;
+              }
+              setState(() {
+                tab = i;
+                if (i == 4) _dashboardKey = UniqueKey();
+              });
+            },
             destinations: [
               NavigationDestination(
                   icon: const Icon(Icons.verified_user_outlined),
@@ -213,6 +213,12 @@ class _MainScreenState extends State<MainScreen> {
               NavigationDestination(
                   icon: const Icon(Icons.groups_outlined),
                   label: L.t('reports')),
+              if (isAdmin)
+                const NavigationDestination(
+                  icon: Icon(Icons.hub_outlined),
+                  label: 'API',
+                  tooltip: 'API Providers',
+                ),
             ],
           ),
         );

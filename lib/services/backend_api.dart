@@ -310,13 +310,125 @@ class BackendApi {
     return data.cast<Map<String, dynamic>>();
   }
 
+  Future<List<Map<String, dynamic>>> bankBrands({bool admin = false}) async {
+    final path = admin ? '/admin/bank-brands' : '/banks/brands';
+    final data = await _request('GET', path) as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> createBankBrand({
+    required String bankSlug,
+    required String bankName,
+  }) async {
+    return await _request('POST', '/admin/bank-brands', body: {
+      'bank_slug': bankSlug,
+      'bank_name': bankName,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> updateBankBrand(
+      String bankSlug, String bankName) async {
+    return await _request(
+      'PATCH',
+      '/admin/bank-brands/$bankSlug',
+      body: {'bank_name': bankName},
+    ) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> uploadBankBrandLogo(
+      String bankSlug, XFile logo) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/admin/bank-brands/$bankSlug/logo'),
+    );
+    if (_token != null) {
+      request.headers['Authorization'] = 'Bearer $_token';
+    }
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'logo_file',
+        await logo.readAsBytes(),
+        filename: logo.name,
+      ),
+    );
+
+    final streamed = await request.send().timeout(const Duration(seconds: 30));
+    final response = await http.Response.fromStream(streamed);
+    dynamic data;
+    try {
+      data = response.body.isEmpty ? null : jsonDecode(response.body);
+    } catch (_) {
+      data = null;
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _errorMessage(data) ??
+            'Bank logo upload failed (${response.statusCode}).',
+      );
+    }
+    return data as Map<String, dynamic>;
+  }
+
   Future<Map<String, dynamic>> saveBankProviderConfig(
-      String bankSlug, int providerId, bool enabled) async {
+      String bankSlug, int providerId, bool enabled,
+      {String? bankName}) async {
     return await _request(
       'PATCH',
       '/admin/bank-provider-configs/$bankSlug',
-      body: {'provider_id': providerId, 'enabled': enabled},
+      body: {
+        'provider_id': providerId,
+        'enabled': enabled,
+        if (bankName != null) 'bank_name': bankName,
+      },
     ) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> createBankProviderConfig({
+    required String bankSlug,
+    required String bankName,
+    required int providerId,
+    required bool enabled,
+  }) async {
+    return await _request('POST', '/admin/bank-provider-configs', body: {
+      'bank_slug': bankSlug,
+      'bank_name': bankName,
+      'provider_id': providerId,
+      'enabled': enabled,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> uploadBankLogo(
+      String bankSlug, XFile logo) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/admin/bank-provider-configs/$bankSlug/logo'),
+    );
+    if (_token != null) {
+      request.headers['Authorization'] = 'Bearer $_token';
+    }
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'logo_file',
+        await logo.readAsBytes(),
+        filename: logo.name,
+      ),
+    );
+
+    final streamed = await request.send().timeout(const Duration(seconds: 30));
+    final response = await http.Response.fromStream(streamed);
+    dynamic data;
+    try {
+      data = response.body.isEmpty ? null : jsonDecode(response.body);
+    } catch (_) {
+      data = null;
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _errorMessage(data) ??
+            'Bank logo upload failed (${response.statusCode}).',
+      );
+    }
+    return data as Map<String, dynamic>;
   }
 
   Future<Map<String, dynamic>> saveApiProvider(Map<String, Object?> body,

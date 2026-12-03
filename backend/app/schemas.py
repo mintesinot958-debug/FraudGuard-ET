@@ -123,6 +123,7 @@ class APIProviderAvailable(BaseModel):
 class BankProviderConfigurationResponse(BaseModel):
     bank_slug: str
     bank_name: str
+    logo_url: str | None = None
     provider_id: int
     provider_name: str
     provider_type: Literal["third_party", "official_bank_api"]
@@ -136,6 +137,59 @@ class BankProviderConfigurationResponse(BaseModel):
 class BankProviderConfigurationUpdate(BaseModel):
     provider_id: int
     enabled: bool
+    bank_name: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @field_validator("bank_name", mode="before")
+    @classmethod
+    def strip_bank_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class BankProviderConfigurationCreate(BaseModel):
+    bank_slug: str = Field(
+        min_length=2,
+        max_length=40,
+        pattern=r"^[a-z0-9][a-z0-9-]*$",
+    )
+    bank_name: str = Field(min_length=1, max_length=100)
+    provider_id: int
+    enabled: bool = True
+
+    @field_validator("bank_name", mode="before")
+    @classmethod
+    def strip_bank_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class BankBrandCreate(BaseModel):
+    bank_slug: str = Field(
+        min_length=2,
+        max_length=40,
+        pattern=r"^[a-z0-9][a-z0-9-]*$",
+    )
+    bank_name: str = Field(min_length=1, max_length=100)
+
+    @field_validator("bank_name", mode="before")
+    @classmethod
+    def strip_bank_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class BankBrandUpdate(BaseModel):
+    bank_name: str = Field(min_length=1, max_length=100)
+
+    @field_validator("bank_name", mode="before")
+    @classmethod
+    def strip_bank_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class BankBrandResponse(BaseModel):
+    bank_slug: str
+    bank_name: str
+    logo_url: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class BankProviderConfigurationHistoryResponse(BaseModel):
@@ -155,6 +209,7 @@ class BankProviderChoice(BaseModel):
     name: str
     provider_name: str
     enabled: bool
+    logo_url: str | None = None
 
 
 class ProviderConnectionTest(BaseModel):

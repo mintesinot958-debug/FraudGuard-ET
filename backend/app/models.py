@@ -150,6 +150,7 @@ class BankProviderConfig(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     bank_slug: Mapped[str] = mapped_column(String(40), unique=True)
     bank_name: Mapped[str] = mapped_column(String(100))
+    logo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     provider_id: Mapped[int] = mapped_column(
         ForeignKey("api_providers.id", ondelete="RESTRICT"), index=True
     )
@@ -168,6 +169,19 @@ class BankProviderConfig(Base):
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
     provider: Mapped[APIProvider] = relationship()
+
+
+class BankBrand(Base):
+    __tablename__ = "bank_brands"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bank_slug: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    bank_name: Mapped[str] = mapped_column(String(100))
+    logo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class BankProviderConfigurationHistory(Base):

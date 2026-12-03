@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../services/backend_api.dart';
 
@@ -17,6 +19,7 @@ class _ApiProviderManagementScreenState
   bool _loading = true;
   List<Map<String, dynamic>> _providers = [];
   List<Map<String, dynamic>> _bankConfigs = [];
+  List<Map<String, dynamic>> _bankBrands = [];
   List<Map<String, dynamic>> _history = [];
   Map<String, dynamic> _stats = {};
   int? _providerFilter;
@@ -40,6 +43,7 @@ class _ApiProviderManagementScreenState
       final values = await Future.wait([
         BackendApi.instance.apiProviders(),
         BackendApi.instance.bankProviderConfigs(),
+        BackendApi.instance.bankBrands(admin: true),
         BackendApi.instance.apiProviderStats(),
         BackendApi.instance.apiVerificationHistory(
           providerId: _providerFilter,
@@ -52,8 +56,9 @@ class _ApiProviderManagementScreenState
       setState(() {
         _providers = values[0] as List<Map<String, dynamic>>;
         _bankConfigs = values[1] as List<Map<String, dynamic>>;
-        _stats = values[2] as Map<String, dynamic>;
-        _history = values[3] as List<Map<String, dynamic>>;
+        _bankBrands = values[2] as List<Map<String, dynamic>>;
+        _stats = values[3] as Map<String, dynamic>;
+        _history = values[4] as List<Map<String, dynamic>>;
         _loading = false;
       });
     } catch (error) {
@@ -122,6 +127,236 @@ class _ApiProviderManagementScreenState
     } catch (error) {
       _toast(error.toString());
     }
+  }
+
+  Future<void> _assignBankProvider(Map<String, dynamic> brand) async {
+    final activeProviders =
+        _providers.where((provider) => provider['active'] == true).toList();
+    if (activeProviders.isEmpty) {
+      _toast(
+          'Add and activate an API provider before assigning one to a bank.');
+      return;
+    }
+
+    final providerId = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) {
+        int selectedId = activeProviders.first['id'] as int;
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: Text('Configure ${brand['bank_name']} verification'),
+            content: DropdownButtonFormField<int>(
+              initialValue: selectedId,
+              decoration: const InputDecoration(
+                labelText: 'Active verification provider',
+              ),
+              items: activeProviders
+                  .map(
+                    (provider) => DropdownMenuItem<int>(
+                      value: provider['id'] as int,
+                      child: Text(provider['name'].toString()),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (value) {
+                if (value != null) {
+                  setDialogState(() => selectedId = value);
+                }
+              },
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, selectedId),
+                child: const Text('Assign provider'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (providerId == null) return;
+
+    try {
+      await BackendApi.instance.createBankProviderConfig(
+        bankSlug: brand['bank_slug'].toString(),
+        bankName: brand['bank_name'].toString(),
+        providerId: providerId,
+        enabled: true,
+      );
+      await _refresh();
+      _toast('Verification provider assigned.');
+    } catch (error) {
+      _toast(error.toString());
+    }
+  }
+
+  Future<void> _editBank([Map<String, dynamic>? config]) async {
+    final slug = TextEditingController(
+      text: config?['bank_slug']?.toString() ?? '',
+    );
+    final name = TextEditingController(
+      text: config?['bank_name']?.toString() ?? '',
+    );
+    XFile? logoFile;
+    Uint8List? logoPreview;
+    String? validationError;
+
+    try {
+      final values = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: Text(
+                config == null ? 'Add bank branding' : 'Edit bank branding'),
+            content: SizedBox(
+              width: 520,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (validationError != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          validationError!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                      ),
+                    if (config == null)
+                      TextField(
+                        controller: slug,
+                        decoration: const InputDecoration(
+                          labelText: 'Bank ID',
+                          helperText: 'Unique lowercase ID, e.g. new-bank',
+                        ),
+                      ),
+                    TextField(
+                      controller: name,
+                      decoration: const InputDecoration(
+                        labelText: 'Bank display name',
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    if (logoPreview != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Image.memory(
+                          logoPreview!,
+                          width: 180,
+                          height: 72,
+                          fit: BoxFit.contain,
+                        ),
+                      )
+                    else if (config?['logo_url'] is String)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Image.network(
+                          _bankLogoUrl(config!['logo_url'] as String),
+                          width: 180,
+                          height: 72,
+                          fit: BoxFit.contain,
+                          errorBuilder: (_, __, ___) =>
+                              const Icon(Icons.broken_image_outlined),
+                        ),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final selected = await ImagePicker().pickImage(
+                          source: ImageSource.gallery,
+                          imageQuality: 90,
+                        );
+                        if (selected == null) return;
+                        final bytes = await selected.readAsBytes();
+                        setDialogState(() {
+                          logoFile = selected;
+                          logoPreview = bytes;
+                        });
+                      },
+                      icon: const Icon(Icons.upload_file),
+                      label: Text(
+                        logoFile == null ? 'Choose bank logo' : 'Change logo',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final bankSlug = slug.text.trim().toLowerCase();
+                  final bankName = name.text.trim();
+                  if (config == null &&
+                      !RegExp(r'^[a-z0-9][a-z0-9-]{1,39}$')
+                          .hasMatch(bankSlug)) {
+                    setDialogState(
+                      () => validationError =
+                          'Use a unique ID with lowercase letters, numbers, or hyphens.',
+                    );
+                    return;
+                  }
+                  if (bankName.isEmpty || bankName.length > 100) {
+                    setDialogState(
+                      () => validationError =
+                          'Enter a bank name of 1 to 100 characters.',
+                    );
+                    return;
+                  }
+                  Navigator.pop(dialogContext, {
+                    'bank_slug': bankSlug,
+                    'bank_name': bankName,
+                  });
+                },
+                child: Text(
+                    config == null ? 'Add bank branding' : 'Save branding'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (values == null) return;
+
+      final bankSlug = values['bank_slug']! as String;
+      if (config == null) {
+        await BackendApi.instance.createBankBrand(
+          bankSlug: bankSlug,
+          bankName: values['bank_name']! as String,
+        );
+      } else {
+        await BackendApi.instance.updateBankBrand(
+          bankSlug,
+          values['bank_name']! as String,
+        );
+      }
+      if (logoFile != null) {
+        await BackendApi.instance.uploadBankBrandLogo(bankSlug, logoFile!);
+      }
+      await _refresh();
+      _toast(
+          config == null ? 'Bank branding added.' : 'Bank branding updated.');
+    } catch (error) {
+      await _refresh();
+      _toast(error.toString());
+    } finally {
+      slug.dispose();
+      name.dispose();
+    }
+  }
+
+  String _bankLogoUrl(String path) {
+    final uri = Uri.tryParse(path);
+    if (uri != null && uri.hasScheme) return path;
+    return '${BackendApi.baseUrl}$path';
   }
 
   Future<void> _delete(Map<String, dynamic> provider) async {
@@ -481,11 +716,73 @@ class _ApiProviderManagementScreenState
                         icon: const Icon(Icons.add),
                         label: const Text('Add API provider')),
                     const SizedBox(height: 20),
+                    Text(
+                      'Banks shown in the verification carousel',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Add a bank name and logo here without configuring its verification API.',
+                    ),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FilledButton.icon(
+                        onPressed: () => _editBank(),
+                        icon: const Icon(Icons.add),
+                        label: const Text('Add bank'),
+                      ),
+                    ),
+                    for (final brand in _bankBrands)
+                      Builder(builder: (context) {
+                        final hasProvider = _bankConfigs.any(
+                          (config) => config['bank_slug'] == brand['bank_slug'],
+                        );
+                        return Card(
+                          child: ListTile(
+                            leading: SizedBox(
+                              width: 64,
+                              height: 44,
+                              child: brand['logo_url'] is String
+                                  ? Image.network(
+                                      _bankLogoUrl(brand['logo_url'] as String),
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, __, ___) => const Icon(
+                                        Icons.account_balance_outlined,
+                                      ),
+                                    )
+                                  : const Icon(Icons.account_balance_outlined),
+                            ),
+                            title: Text(brand['bank_name'].toString()),
+                            subtitle: Text(
+                              hasProvider
+                                  ? brand['bank_slug'].toString()
+                                  : '${brand['bank_slug']} • No verification provider',
+                            ),
+                            trailing: Wrap(
+                              spacing: 4,
+                              children: [
+                                IconButton(
+                                  tooltip: 'Edit bank name and logo',
+                                  onPressed: () => _editBank(brand),
+                                  icon: const Icon(Icons.edit_outlined),
+                                ),
+                                if (!hasProvider)
+                                  IconButton(
+                                    tooltip: 'Assign verification provider',
+                                    onPressed: () => _assignBankProvider(brand),
+                                    icon: const Icon(Icons.link_outlined),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    const SizedBox(height: 16),
                     Text('Bank API Provider Management',
                         style: Theme.of(context).textTheme.titleLarge),
                     const SizedBox(height: 8),
                     const Text(
-                        'Cheki is the temporary third-party verification provider. Configure official APIs per bank as they become available.'),
+                        'Assign a verification provider to banks when one is available. Banks without an active provider stay out of receipt verification.'),
                     for (final config in _bankConfigs)
                       Card(
                         child: Padding(
@@ -493,9 +790,37 @@ class _ApiProviderManagementScreenState
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(config['bank_name'].toString(),
-                                  style:
-                                      Theme.of(context).textTheme.titleMedium),
+                              Row(
+                                children: [
+                                  SizedBox(
+                                    width: 72,
+                                    height: 48,
+                                    child: config['logo_url'] is String
+                                        ? Image.network(
+                                            _bankLogoUrl(
+                                              config['logo_url'] as String,
+                                            ),
+                                            fit: BoxFit.contain,
+                                            errorBuilder: (_, __, ___) =>
+                                                const Icon(
+                                              Icons.account_balance_outlined,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.account_balance_outlined,
+                                          ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      config['bank_name'].toString(),
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium,
+                                    ),
+                                  ),
+                                ],
+                              ),
                               const SizedBox(height: 4),
                               Text(
                                   'Current provider: ${config['provider_name']} • ${config['provider_type'] == 'third_party' ? 'Third-party' : 'Official Bank API'}${config['temporary_provider'] == true ? ' (Temporary Provider)' : ''}'),

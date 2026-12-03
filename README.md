@@ -77,14 +77,20 @@ screen reports that the service is unavailable.
 
 ### Administrator API provider management
 
-Administrators can use the dedicated **API Providers** button in the top-right
-app bar to register, edit, activate/deactivate, test, and remove external
-providers. The same screen includes **Bank API Provider Management**, with a
-separate provider assignment and enable switch for CBE, Awash, Dashen, BOA,
-Wegagen, Hibret, Nib, and Zemen. Each is initially assigned to
-**Cheki (Temporary Provider)** through the existing Cheki verification
-integration. When an official bank API is available, register its API settings
-and assign it to that bank without changing other banks.
+Administrators can select **API Providers** at the far right of the bottom
+navigation bar to register, edit, activate/deactivate, test, and remove external
+providers. The same screen includes separate bank branding and provider
+configuration sections. Admins can add a bank name and logo to the animated
+verification carousel without configuring an API provider. Receipt verification
+only lists banks that have an enabled configuration and active provider. CBE,
+Awash, Dashen, BOA, Wegagen, Hibret, Nib, and Zemen are preconfigured. Each is
+initially assigned to **Cheki (Temporary Provider)** through the existing Cheki
+verification integration. When an official bank API is available, register its
+API settings and assign it to that bank without changing other banks.
+
+Bank logos can be uploaded as PNG, JPEG, or WebP files up to 2 MB. They are
+stored in the persistent uploads directory and shown in the receipt verification
+screen. A bank must be assigned an active provider and enabled to appear there.
 
 Credentials are encrypted in the backend database and are never returned to
 the client. Configure
@@ -99,14 +105,14 @@ reachability and authentication only. A provider must also be activated by an
 administrator before it appears in the receipt verification form. Verification
 history is available in the provider page and is retained if a provider is deleted.
 
-The backend creates the provider-assignment table and adds the required columns
-on startup. For a manual SQLite schema migration, apply
+The backend creates the provider-assignment and bank-branding tables and adds
+the required columns on startup. For a manual SQLite schema migration, apply
 `backend/migrations/001_bank_provider_configuration.sql` once to the existing
 database before starting the updated backend. The migration registers Cheki and
 the eight bank defaults and creates a per-bank configuration audit history.
 PostgreSQL deployments receive the same schema updates through the backend's
-SQLAlchemy initialization; do not run the SQLite-specific SQL file against
-PostgreSQL.
+SQLAlchemy initialization, including the bank brand and logo tables; do not run
+the SQLite-specific SQL file against PostgreSQL.
 
 Cheki is temporary, not an official bank API. A decoded or parsed receipt, an
 HTTP success, a timeout, or any unavailable/invalid response is never treated as

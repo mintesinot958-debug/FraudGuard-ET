@@ -26,6 +26,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import delete, func, inspect, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
@@ -52,6 +53,7 @@ from .models import (
     BankProviderConfigurationHistory,
     ProviderCredential,
     APIVerificationHistory,
+    BankBrand,
 )
 from .schemas import (
     AuthResponse,
@@ -81,6 +83,10 @@ from .schemas import (
     BankProviderConfigurationResponse,
     BankProviderConfigurationHistoryResponse,
     BankProviderConfigurationUpdate,
+    BankProviderConfigurationCreate,
+    BankBrandCreate,
+    BankBrandUpdate,
+    BankBrandResponse,
     BankProviderChoice,
 )
 from .security import (
@@ -95,9 +101,11 @@ UPLOAD_ROOT = os.getenv("UPLOADS_DIR", "uploads")
 UPLOAD_DIR = os.path.join(UPLOAD_ROOT, "videos")
 IMAGE_UPLOAD_DIR = os.path.join(UPLOAD_ROOT, "education")
 EVIDENCE_UPLOAD_DIR = os.path.join(UPLOAD_ROOT, "evidence")
+BANK_LOGO_UPLOAD_DIR = os.path.join(UPLOAD_ROOT, "bank-logos")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(IMAGE_UPLOAD_DIR, exist_ok=True)
 os.makedirs(EVIDENCE_UPLOAD_DIR, exist_ok=True)
+os.makedirs(BANK_LOGO_UPLOAD_DIR, exist_ok=True)
 logger = logging.getLogger(__name__)
 
 Base.metadata.create_all(bind=engine)
@@ -124,6 +132,14 @@ with engine.begin() as connection:
     if "image_url" not in education_columns:
         connection.execute(
             text("ALTER TABLE education_content ADD COLUMN image_url VARCHAR(500)")
+        )
+    bank_config_columns = {
+        column["name"]
+        for column in inspect(engine).get_columns("bank_provider_configs")
+    }
+    if "logo_url" not in bank_config_columns:
+        connection.execute(
+            text("ALTER TABLE bank_provider_configs ADD COLUMN logo_url VARCHAR(500)")
         )
     provider_columns = {
         column["name"] for column in inspect(engine).get_columns("api_providers")
@@ -213,6 +229,40 @@ def _initialize_bank_providers() -> None:
 
 
 _initialize_bank_providers()
+
+
+def _initialize_bank_brands() -> None:
+    with SessionLocal() as db:
+        brand_slugs = set(db.scalars(select(BankBrand.bank_slug)))
+        configs = {
+            item.bank_slug: item
+            for item in db.scalars(select(BankProviderConfig))
+        }
+        for bank_slug, default_name in _SUPPORTED_BANKS:
+            config = configs.get(bank_slug)
+            if bank_slug not in brand_slugs:
+                db.add(
+                    BankBrand(
+                        bank_slug=bank_slug,
+                        bank_name=config.bank_name if config else default_name,
+                        logo_url=config.logo_url if config else None,
+                    )
+                )
+                brand_slugs.add(bank_slug)
+        for bank_slug, config in configs.items():
+            if bank_slug not in brand_slugs:
+                db.add(
+                    BankBrand(
+                        bank_slug=bank_slug,
+                        bank_name=config.bank_name,
+                        logo_url=config.logo_url,
+                    )
+                )
+                brand_slugs.add(bank_slug)
+        db.commit()
+
+
+_initialize_bank_brands()
 
 app = FastAPI(title="FraudGuard ET AI API", version="1.0.0")
 app.mount("/uploads", StaticFiles(directory=UPLOAD_ROOT), name="uploads")
@@ -1023,6 +1073,7 @@ def _bank_provider_response(item: BankProviderConfig) -> BankProviderConfigurati
     return BankProviderConfigurationResponse(
         bank_slug=item.bank_slug,
         bank_name=item.bank_name,
+        logo_url=item.logo_url,
         provider_id=provider.id,
         provider_name=provider.name,
         provider_type=(
@@ -1049,15 +1100,127 @@ def bank_provider_choices(db: Session = Depends(get_db)):
         )
         .order_by(BankProviderConfig.bank_name)
     )
+    brand_by_slug = {
+        brand.bank_slug: brand
+        for brand in db.scalars(select(BankBrand))
+    }
     return [
         BankProviderChoice(
             id=item.bank_slug,
-            name=item.bank_name,
+            name=brand_by_slug[item.bank_slug].bank_name
+            if item.bank_slug in brand_by_slug
+            else item.bank_name,
             provider_name=item.provider.name,
             enabled=item.enabled,
+            logo_url=brand_by_slug[item.bank_slug].logo_url
+            if item.bank_slug in brand_by_slug
+            else item.logo_url,
         )
         for item in configs
     ]
+
+
+def _bank_brand_response(brand: BankBrand) -> BankBrandResponse:
+    return BankBrandResponse(
+        bank_slug=brand.bank_slug,
+        bank_name=brand.bank_name,
+        logo_url=brand.logo_url,
+    )
+
+
+@app.get("/banks/brands", response_model=list[BankBrandResponse])
+def bank_brands(db: Session = Depends(get_db)):
+    return [
+        _bank_brand_response(brand)
+        for brand in db.scalars(
+            select(BankBrand).order_by(BankBrand.bank_name)
+        )
+    ]
+
+
+@app.get("/admin/bank-brands", response_model=list[BankBrandResponse])
+def admin_list_bank_brands(
+    db: Session = Depends(get_db), _: User = Depends(require_admin)
+):
+    return bank_brands(db)
+
+
+@app.post(
+    "/admin/bank-brands",
+    response_model=BankBrandResponse,
+    status_code=201,
+)
+def admin_create_bank_brand(
+    body: BankBrandCreate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    bank_slug = body.bank_slug.strip().lower()
+    if db.scalar(
+        select(BankBrand.id).where(BankBrand.bank_slug == bank_slug)
+    ) is not None:
+        raise HTTPException(status_code=409, detail="Bank ID already exists.")
+    brand = BankBrand(bank_slug=bank_slug, bank_name=body.bank_name)
+    db.add(brand)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Bank ID already exists.") from None
+    db.refresh(brand)
+    return _bank_brand_response(brand)
+
+
+@app.patch(
+    "/admin/bank-brands/{bank_slug}",
+    response_model=BankBrandResponse,
+)
+def admin_update_bank_brand(
+    bank_slug: str,
+    body: BankBrandUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    brand = db.scalar(
+        select(BankBrand).where(BankBrand.bank_slug == bank_slug)
+    )
+    if brand is None:
+        raise HTTPException(status_code=404, detail="Bank brand not found.")
+    brand.bank_name = body.bank_name
+    config = db.scalar(
+        select(BankProviderConfig).where(BankProviderConfig.bank_slug == bank_slug)
+    )
+    if config is not None:
+        config.bank_name = body.bank_name
+    db.commit()
+    db.refresh(brand)
+    return _bank_brand_response(brand)
+
+
+@app.post(
+    "/admin/bank-brands/{bank_slug}/logo",
+    response_model=BankBrandResponse,
+)
+async def admin_upload_bank_brand_logo(
+    bank_slug: str,
+    logo_file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    brand = db.scalar(
+        select(BankBrand).where(BankBrand.bank_slug == bank_slug)
+    )
+    if brand is None:
+        raise HTTPException(status_code=404, detail="Bank brand not found.")
+    brand.logo_url = await _save_bank_logo(logo_file)
+    config = db.scalar(
+        select(BankProviderConfig).where(BankProviderConfig.bank_slug == bank_slug)
+    )
+    if config is not None:
+        config.logo_url = brand.logo_url
+    db.commit()
+    db.refresh(brand)
+    return _bank_brand_response(brand)
 
 
 @app.get("/admin/api-providers", response_model=list[APIProviderResponse])
@@ -1080,6 +1243,120 @@ def admin_list_bank_provider_configs(
         .order_by(BankProviderConfig.bank_name)
     )
     return [_bank_provider_response(item) for item in configs]
+
+
+@app.post(
+    "/admin/bank-provider-configs",
+    response_model=BankProviderConfigurationResponse,
+    status_code=201,
+)
+def admin_create_bank_provider_config(
+    body: BankProviderConfigurationCreate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    bank_slug = body.bank_slug.strip().lower()
+    if db.scalar(
+        select(BankProviderConfig.id).where(
+            BankProviderConfig.bank_slug == bank_slug
+        )
+    ) is not None:
+        raise HTTPException(status_code=409, detail="Bank slug already exists.")
+    provider = db.get(APIProvider, body.provider_id)
+    if provider is None:
+        raise HTTPException(status_code=404, detail="API provider not found.")
+    if body.enabled and not provider.active:
+        raise HTTPException(
+            status_code=422,
+            detail="Activate the selected API provider before enabling it for this bank.",
+        )
+
+    config = BankProviderConfig(
+        bank_slug=bank_slug,
+        bank_name=body.bank_name,
+        provider=provider,
+        enabled=body.enabled,
+        connection_status="not_tested",
+        configuration_status=(
+            "configured"
+            if provider.built_in or (provider.response_mapping or {}).get("status")
+            else "incomplete"
+        ),
+    )
+    if db.scalar(
+        select(BankBrand.id).where(BankBrand.bank_slug == bank_slug)
+    ) is None:
+        db.add(BankBrand(bank_slug=bank_slug, bank_name=body.bank_name))
+    db.add(config)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Bank slug already exists.") from None
+    db.refresh(config)
+    return _bank_provider_response(config)
+
+
+async def _save_bank_logo(logo_file: UploadFile) -> str:
+    extensions = {
+        "image/jpeg": (".jpg", b"\xff\xd8\xff"),
+        "image/png": (".png", b"\x89PNG\r\n\x1a\n"),
+        "image/webp": (".webp", b"RIFF"),
+    }
+    if logo_file.content_type not in {"application/octet-stream", *extensions}:
+        raise HTTPException(status_code=415, detail="Use a JPEG, PNG, or WebP logo.")
+
+    image_bytes = await logo_file.read(2 * 1024 * 1024 + 1)
+    if len(image_bytes) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Bank logos must be 2 MB or less.")
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        detected_type = "image/jpeg"
+    elif image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_type = "image/png"
+    elif image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        detected_type = "image/webp"
+    else:
+        raise HTTPException(
+            status_code=415, detail="The uploaded logo is not a valid image."
+        )
+    if logo_file.content_type not in {"application/octet-stream", detected_type}:
+        raise HTTPException(
+            status_code=415, detail="Logo content does not match its file type."
+        )
+
+    extension = extensions[detected_type][0]
+    filename = f"{uuid.uuid4().hex}{extension}"
+    with open(os.path.join(BANK_LOGO_UPLOAD_DIR, filename), "wb") as target:
+        target.write(image_bytes)
+    return f"/uploads/bank-logos/{filename}"
+
+
+@app.post(
+    "/admin/bank-provider-configs/{bank_slug}/logo",
+    response_model=BankProviderConfigurationResponse,
+)
+async def admin_upload_bank_logo(
+    bank_slug: str,
+    logo_file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    config = db.scalar(
+        select(BankProviderConfig).where(BankProviderConfig.bank_slug == bank_slug)
+    )
+    if config is None:
+        raise HTTPException(
+            status_code=404, detail="Bank provider configuration not found."
+        )
+    config.logo_url = await _save_bank_logo(logo_file)
+    brand = db.scalar(
+        select(BankBrand).where(BankBrand.bank_slug == bank_slug)
+    )
+    if brand is not None:
+        brand.logo_url = config.logo_url
+    db.commit()
+    db.refresh(config)
+    return _bank_provider_response(config)
 
 
 @app.patch(
@@ -1108,6 +1385,13 @@ def admin_update_bank_provider_config(
     previous_provider = config.provider
     previous_provider_id = config.provider_id
     previous_enabled = config.enabled
+    if body.bank_name is not None:
+        config.bank_name = body.bank_name
+        brand = db.scalar(
+            select(BankBrand).where(BankBrand.bank_slug == bank_slug)
+        )
+        if brand is not None:
+            brand.bank_name = body.bank_name
     if provider.id != config.provider_id:
         config.connection_status = "not_tested"
         config.last_successful_verification_at = None

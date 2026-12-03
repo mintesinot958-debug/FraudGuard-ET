@@ -4,15 +4,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../l10n.dart';
 import '../services/fraud_engine.dart';
-import '../services/backend_api.dart';
 import '../services/sms_monitor_service.dart';
 
 class _ScannedPaymentSms {
   final PaymentSmsMessage message;
   final PaymentSmsAnalysis analysis;
-  final Map<String, dynamic>? serverResult;
 
-  const _ScannedPaymentSms(this.message, this.analysis, [this.serverResult]);
+  const _ScannedPaymentSms(this.message, this.analysis);
 }
 
 class SmsMonitorScreen extends StatefulWidget {
@@ -63,12 +61,7 @@ class _SmsMonitorScreenState extends State<SmsMonitorScreen> {
       for (final message in sms) {
         final analysis = FraudEngine.analyzePaymentSms(message.body);
         if (analysis.isPaymentRelated) {
-          final result = await BackendApi.instance.analyzeSms(
-            body: message.body,
-            sender: message.sender,
-            receivedAt: message.receivedAt,
-          );
-          payments.add(_ScannedPaymentSms(message, analysis, result));
+          payments.add(_ScannedPaymentSms(message, analysis));
         }
       }
       if (mounted) {
@@ -76,13 +69,11 @@ class _SmsMonitorScreenState extends State<SmsMonitorScreen> {
           _messages = payments;
           _hasScanned = true;
         });
-        if (payments.any((item) {
-          final details = item.serverResult?['verification_details'] as Map<String, dynamic>?;
-          final rules = details?['triggered_rules'] as List<dynamic>? ?? const [];
-          return rules.isNotEmpty || ((item.serverResult?['risk_score'] as num?)?.toInt() ?? 0) >= 20;
-        })) {
+        if (payments.any((item) => item.analysis.label != ScamLabel.safe)) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Suspicious payment message detected. Do not share PINs or OTPs.')),
+            const SnackBar(
+                content: Text(
+                    'Suspicious payment message detected. Do not share PINs or OTPs.')),
           );
         }
       }
@@ -104,15 +95,12 @@ class _SmsMonitorScreenState extends State<SmsMonitorScreen> {
       };
 
   Widget _messageCard(_ScannedPaymentSms item) {
-    final serverScore = (item.serverResult?['risk_score'] as num?)?.toInt();
-    final score = serverScore ?? item.analysis.score;
-    final rules = (item.serverResult?['verification_details'] as Map<String, dynamic>?)?['triggered_rules'] as List<dynamic>? ?? const [];
-    final level = item.serverResult?['risk_level'];
-    final color = level == 'high' || (level == null && item.analysis.label == ScamLabel.scam)
-        ? Colors.red
-        : level == 'medium' || (level == null && item.analysis.label == ScamLabel.suspicious)
-            ? Colors.orange
-            : Colors.green;
+    final score = item.analysis.score;
+    final color = switch (item.analysis.label) {
+      ScamLabel.safe => Colors.green,
+      ScamLabel.suspicious => Colors.orange,
+      ScamLabel.scam => Colors.red,
+    };
     final date = item.message.receivedAt.toLocal();
     final sender = item.message.sender.trim();
     final displaySender = sender.isEmpty
@@ -150,7 +138,7 @@ class _SmsMonitorScreenState extends State<SmsMonitorScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    level == 'high' ? 'High risk' : level == 'medium' ? 'Medium risk' : level == 'low' ? 'Low risk' : _labelFor(item.analysis.label),
+                    _labelFor(item.analysis.label),
                     style: TextStyle(
                       color: color,
                       fontWeight: FontWeight.bold,
@@ -163,10 +151,6 @@ class _SmsMonitorScreenState extends State<SmsMonitorScreen> {
             for (final reason in item.analysis.reasons) ...[
               const SizedBox(height: 6),
               Text('• ${L.reason(reason)}'),
-            ],
-            for (final rule in rules) ...[
-              const SizedBox(height: 6),
-              Text('${rule['rule_id']}: ${rule['explanation']}'),
             ],
           ],
         ),
