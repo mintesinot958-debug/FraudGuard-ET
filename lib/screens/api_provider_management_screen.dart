@@ -27,6 +27,7 @@ class _ApiProviderManagementScreenState
   DateTime? _dateFrom;
   DateTime? _dateTo;
   String? _error;
+  String? _bankBrandError;
 
   @override
   void initState() {
@@ -38,12 +39,12 @@ class _ApiProviderManagementScreenState
     setState(() {
       _loading = true;
       _error = null;
+      _bankBrandError = null;
     });
     try {
       final values = await Future.wait([
         BackendApi.instance.apiProviders(),
         BackendApi.instance.bankProviderConfigs(),
-        BackendApi.instance.bankBrands(admin: true),
         BackendApi.instance.apiProviderStats(),
         BackendApi.instance.apiVerificationHistory(
           providerId: _providerFilter,
@@ -52,13 +53,21 @@ class _ApiProviderManagementScreenState
           dateTo: _dateTo,
         ),
       ]);
+      List<Map<String, dynamic>> bankBrands = [];
+      String? bankBrandError;
+      try {
+        bankBrands = await BackendApi.instance.bankBrands(admin: true);
+      } on ApiException catch (error) {
+        bankBrandError = error.message;
+      }
       if (!mounted) return;
       setState(() {
         _providers = values[0] as List<Map<String, dynamic>>;
         _bankConfigs = values[1] as List<Map<String, dynamic>>;
-        _bankBrands = values[2] as List<Map<String, dynamic>>;
-        _stats = values[3] as Map<String, dynamic>;
-        _history = values[4] as List<Map<String, dynamic>>;
+        _bankBrands = bankBrands;
+        _bankBrandError = bankBrandError;
+        _stats = values[2] as Map<String, dynamic>;
+        _history = values[3] as List<Map<String, dynamic>>;
         _loading = false;
       });
     } catch (error) {
@@ -721,62 +730,83 @@ class _ApiProviderManagementScreenState
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
                     const SizedBox(height: 4),
-                    const Text(
-                      'Add a bank name and logo here without configuring its verification API.',
-                    ),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: FilledButton.icon(
-                        onPressed: () => _editBank(),
-                        icon: const Icon(Icons.add),
-                        label: const Text('Add bank'),
-                      ),
-                    ),
-                    for (final brand in _bankBrands)
-                      Builder(builder: (context) {
-                        final hasProvider = _bankConfigs.any(
-                          (config) => config['bank_slug'] == brand['bank_slug'],
-                        );
-                        return Card(
-                          child: ListTile(
-                            leading: SizedBox(
-                              width: 64,
-                              height: 44,
-                              child: brand['logo_url'] is String
-                                  ? Image.network(
-                                      _bankLogoUrl(brand['logo_url'] as String),
-                                      fit: BoxFit.contain,
-                                      errorBuilder: (_, __, ___) => const Icon(
-                                        Icons.account_balance_outlined,
-                                      ),
-                                    )
-                                  : const Icon(Icons.account_balance_outlined),
-                            ),
-                            title: Text(brand['bank_name'].toString()),
-                            subtitle: Text(
-                              hasProvider
-                                  ? brand['bank_slug'].toString()
-                                  : '${brand['bank_slug']} • No verification provider',
-                            ),
-                            trailing: Wrap(
-                              spacing: 4,
-                              children: [
-                                IconButton(
-                                  tooltip: 'Edit bank name and logo',
-                                  onPressed: () => _editBank(brand),
-                                  icon: const Icon(Icons.edit_outlined),
-                                ),
-                                if (!hasProvider)
-                                  IconButton(
-                                    tooltip: 'Assign verification provider',
-                                    onPressed: () => _assignBankProvider(brand),
-                                    icon: const Icon(Icons.link_outlined),
-                                  ),
-                              ],
-                            ),
+                    if (_bankBrandError != null)
+                      Card(
+                        child: ListTile(
+                          leading: const Icon(Icons.cloud_off_outlined),
+                          title: const Text('Bank branding is unavailable'),
+                          subtitle: Text(
+                            'Deploy the backend update to add banks and logos. $_bankBrandError',
                           ),
-                        );
-                      }),
+                          trailing: IconButton(
+                            tooltip: 'Retry',
+                            onPressed: _refresh,
+                            icon: const Icon(Icons.refresh),
+                          ),
+                        ),
+                      )
+                    else ...[
+                      const Text(
+                        'Add a bank name and logo here without configuring its verification API.',
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FilledButton.icon(
+                          onPressed: () => _editBank(),
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add bank'),
+                        ),
+                      ),
+                      for (final brand in _bankBrands)
+                        Builder(builder: (context) {
+                          final hasProvider = _bankConfigs.any(
+                            (config) =>
+                                config['bank_slug'] == brand['bank_slug'],
+                          );
+                          return Card(
+                            child: ListTile(
+                              leading: SizedBox(
+                                width: 64,
+                                height: 44,
+                                child: brand['logo_url'] is String
+                                    ? Image.network(
+                                        _bankLogoUrl(
+                                            brand['logo_url'] as String),
+                                        fit: BoxFit.contain,
+                                        errorBuilder: (_, __, ___) =>
+                                            const Icon(
+                                                Icons.account_balance_outlined),
+                                      )
+                                    : const Icon(
+                                        Icons.account_balance_outlined),
+                              ),
+                              title: Text(brand['bank_name'].toString()),
+                              subtitle: Text(
+                                hasProvider
+                                    ? brand['bank_slug'].toString()
+                                    : '${brand['bank_slug']} • No verification provider',
+                              ),
+                              trailing: Wrap(
+                                spacing: 4,
+                                children: [
+                                  IconButton(
+                                    tooltip: 'Edit bank name and logo',
+                                    onPressed: () => _editBank(brand),
+                                    icon: const Icon(Icons.edit_outlined),
+                                  ),
+                                  if (!hasProvider)
+                                    IconButton(
+                                      tooltip: 'Assign verification provider',
+                                      onPressed: () =>
+                                          _assignBankProvider(brand),
+                                      icon: const Icon(Icons.link_outlined),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }),
+                    ],
                     const SizedBox(height: 16),
                     Text('Bank API Provider Management',
                         style: Theme.of(context).textTheme.titleLarge),
