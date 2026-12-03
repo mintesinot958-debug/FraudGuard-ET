@@ -9,6 +9,7 @@ import 'screens/verify_screen.dart';
 import 'screens/onboarding_screen.dart';
 import 'screens/education_screen.dart';
 import 'screens/admin_management_screen.dart';
+import 'screens/api_provider_management_screen.dart';
 import 'screens/community_reports_screen.dart';
 import 'services/auth_store.dart';
 import 'services/backend_api.dart';
@@ -157,6 +158,17 @@ class _MainScreenState extends State<MainScreen> {
                     context,
                     MaterialPageRoute(
                         builder: (_) => const AdminManagementScreen()),
+                  ),
+                ),
+              if (isAdmin)
+                IconButton(
+                  icon: const Icon(Icons.hub_outlined),
+                  tooltip: 'API Providers',
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const ApiProviderManagementScreen(),
+                    ),
                   ),
                 ),
               IconButton(

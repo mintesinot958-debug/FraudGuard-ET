@@ -103,6 +103,7 @@ class APIProviderResponse(BaseModel):
     response_mapping: dict[str, str]
     timeout_seconds: int
     active: bool
+    built_in: bool
     connection_status: str
     last_tested_at: datetime | None
     has_api_key: bool
@@ -119,6 +120,43 @@ class APIProviderAvailable(BaseModel):
     provider_type: str
 
 
+class BankProviderConfigurationResponse(BaseModel):
+    bank_slug: str
+    bank_name: str
+    provider_id: int
+    provider_name: str
+    provider_type: Literal["third_party", "official_bank_api"]
+    temporary_provider: bool
+    enabled: bool
+    connection_status: str
+    configuration_status: str
+    last_successful_verification_at: datetime | None
+
+
+class BankProviderConfigurationUpdate(BaseModel):
+    provider_id: int
+    enabled: bool
+
+
+class BankProviderConfigurationHistoryResponse(BaseModel):
+    id: int
+    bank_slug: str
+    previous_provider_name: str | None
+    provider_name: str
+    enabled: bool
+    changed_by: int
+    changed_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class BankProviderChoice(BaseModel):
+    id: str
+    name: str
+    provider_name: str
+    enabled: bool
+
+
 class ProviderConnectionTest(BaseModel):
     status: Literal["reachable", "authentication_failed", "timeout", "connection_error", "unsupported_response"]
     response_status: int | None = None
@@ -129,6 +167,7 @@ class ProviderVerificationHistoryResponse(BaseModel):
     id: int
     provider_id: int | None
     provider_name: str
+    bank_slug: str | None
     transaction_reference: str | None
     status: str
     response_status: int | None

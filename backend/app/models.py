@@ -124,6 +124,7 @@ class APIProvider(Base):
     response_mapping: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)
     timeout_seconds: Mapped[int] = mapped_column(Integer, default=10)
     active: Mapped[bool] = mapped_column(default=False)
+    built_in: Mapped[bool] = mapped_column(default=False, server_default="false")
     connection_status: Mapped[str] = mapped_column(String(30), default="not_tested")
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -143,12 +144,64 @@ class ProviderCredential(Base):
     provider: Mapped[APIProvider] = relationship(back_populates="credential")
 
 
+class BankProviderConfig(Base):
+    __tablename__ = "bank_provider_configs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bank_slug: Mapped[str] = mapped_column(String(40), unique=True)
+    bank_name: Mapped[str] = mapped_column(String(100))
+    provider_id: Mapped[int] = mapped_column(
+        ForeignKey("api_providers.id", ondelete="RESTRICT"), index=True
+    )
+    enabled: Mapped[bool] = mapped_column(default=True, server_default="true")
+    connection_status: Mapped[str] = mapped_column(
+        String(30), default="not_tested", server_default="not_tested"
+    )
+    configuration_status: Mapped[str] = mapped_column(
+        String(30), default="configured", server_default="configured"
+    )
+    last_successful_verification_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+    provider: Mapped[APIProvider] = relationship()
+
+
+class BankProviderConfigurationHistory(Base):
+    __tablename__ = "bank_provider_configuration_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bank_config_id: Mapped[int] = mapped_column(
+        ForeignKey("bank_provider_configs.id", ondelete="CASCADE"), index=True
+    )
+    bank_slug: Mapped[str] = mapped_column(String(40), index=True)
+    previous_provider_id: Mapped[int | None] = mapped_column(
+        ForeignKey("api_providers.id", ondelete="SET NULL"), nullable=True
+    )
+    previous_provider_name: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+    provider_id: Mapped[int | None] = mapped_column(
+        ForeignKey("api_providers.id", ondelete="SET NULL"), nullable=True
+    )
+    provider_name: Mapped[str] = mapped_column(String(100))
+    enabled: Mapped[bool] = mapped_column()
+    changed_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
+    )
+
+
 class APIVerificationHistory(Base):
     __tablename__ = "api_verification_history"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     provider_id: Mapped[int | None] = mapped_column(ForeignKey("api_providers.id", ondelete="SET NULL"), nullable=True, index=True)
     provider_name: Mapped[str] = mapped_column(String(100))
+    bank_slug: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     transaction_reference: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(24), index=True)
     response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)

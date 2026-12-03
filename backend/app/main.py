@@ -29,9 +29,9 @@ from sqlalchemy import delete, func, inspect, select, text, update
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
-from .cheki import ChekiError, ChekiResult, get_banks, verify_with_cheki
+from .cheki import ChekiError, ChekiResult, get_banks, get_health, verify_with_cheki
 from .config import settings
-from .database import Base, engine, get_db
+from .database import Base, SessionLocal, engine, get_db
 from .fraud import RiskAssessment, fraud_scorer
 from .rule_engine import classify as classify_rules, payment_rules, receipt_rules, sms_rules
 from .provider_connector import (
@@ -48,6 +48,8 @@ from .models import (
     EducationContent,
     PasswordResetToken,
     APIProvider,
+    BankProviderConfig,
+    BankProviderConfigurationHistory,
     ProviderCredential,
     APIVerificationHistory,
 )
@@ -76,6 +78,10 @@ from .schemas import (
     APIProviderAvailable,
     ProviderConnectionTest,
     ProviderVerificationHistoryResponse,
+    BankProviderConfigurationResponse,
+    BankProviderConfigurationHistoryResponse,
+    BankProviderConfigurationUpdate,
+    BankProviderChoice,
 )
 from .security import (
     create_access_token,
@@ -119,6 +125,94 @@ with engine.begin() as connection:
         connection.execute(
             text("ALTER TABLE education_content ADD COLUMN image_url VARCHAR(500)")
         )
+    provider_columns = {
+        column["name"] for column in inspect(engine).get_columns("api_providers")
+    }
+    if "built_in" not in provider_columns:
+        connection.execute(
+            text(
+                "ALTER TABLE api_providers "
+                "ADD COLUMN built_in BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
+    verification_columns = {
+        column["name"]
+        for column in inspect(engine).get_columns("api_verification_history")
+    }
+    if "bank_slug" not in verification_columns:
+        connection.execute(
+            text("ALTER TABLE api_verification_history ADD COLUMN bank_slug VARCHAR(40)")
+        )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS "
+            "ix_api_verification_history_bank_slug "
+            "ON api_verification_history (bank_slug)"
+        )
+    )
+
+
+_SUPPORTED_BANKS = (
+    ("cbe", "Commercial Bank of Ethiopia (CBE)"),
+    ("awash", "Awash Bank"),
+    ("dashen", "Dashen Bank"),
+    ("boa", "Bank of Abyssinia (BOA)"),
+    ("wegagen", "Wegagen Bank"),
+    ("hibret", "Hibret Bank"),
+    ("nib", "Nib International Bank"),
+    ("zemen", "Zemen Bank"),
+)
+
+
+def _initialize_bank_providers() -> None:
+    with SessionLocal() as db:
+        cheki = db.scalar(select(APIProvider).where(APIProvider.slug == "cheki"))
+        if cheki is None:
+            cheki = APIProvider(
+                slug="cheki",
+                name="Cheki (Temporary Provider)",
+                provider_type="bank",
+                base_url="https://cheki.et/api",
+                verification_endpoint="/verify",
+                auth_type="none",
+                request_method="POST",
+                request_format="JSON",
+                request_mapping={"reference": "reference", "amount": "amount"},
+                response_mapping={},
+                active=True,
+                built_in=True,
+                connection_status="not_tested",
+            )
+            db.add(cheki)
+            db.flush()
+        else:
+            cheki.name = "Cheki (Temporary Provider)"
+            cheki.base_url = "https://cheki.et/api"
+            cheki.verification_endpoint = "/verify"
+            cheki.active = True
+            cheki.built_in = True
+            cheki.connection_status = "not_tested"
+
+        for bank_slug, bank_name in _SUPPORTED_BANKS:
+            if db.scalar(
+                select(BankProviderConfig.id).where(
+                    BankProviderConfig.bank_slug == bank_slug
+                )
+            ) is None:
+                db.add(
+                    BankProviderConfig(
+                        bank_slug=bank_slug,
+                        bank_name=bank_name,
+                        provider=cheki,
+                        enabled=True,
+                        connection_status="not_tested",
+                        configuration_status="configured",
+                    )
+                )
+        db.commit()
+
+
+_initialize_bank_providers()
 
 app = FastAPI(title="FraudGuard ET AI API", version="1.0.0")
 app.mount("/uploads", StaticFiles(directory=UPLOAD_ROOT), name="uploads")
@@ -873,7 +967,8 @@ def _provider_response(item: APIProvider) -> APIProviderResponse:
         api_key_header=item.api_key_header, request_method=item.request_method,
         request_format=item.request_format, request_mapping=item.request_mapping or {},
         response_mapping=item.response_mapping or {}, timeout_seconds=item.timeout_seconds,
-        active=item.active, connection_status=item.connection_status,
+        active=item.active, built_in=item.built_in,
+        connection_status=item.connection_status,
         last_tested_at=item.last_tested_at,
         has_api_key=bool(credential and credential.api_key_encrypted),
         has_api_secret=bool(credential and credential.api_secret_encrypted),
@@ -906,13 +1001,157 @@ def _validate_provider_payload(payload: APIProviderSubmission, *, has_key: bool,
 
 @app.get("/providers/available", response_model=list[APIProviderAvailable])
 def available_providers(db: Session = Depends(get_db)):
-    return [APIProviderAvailable(id=item.slug, name=item.name, provider_type=item.provider_type)
-            for item in db.scalars(select(APIProvider).where(APIProvider.active.is_(True)).order_by(APIProvider.name))]
+    assigned_provider_ids = select(BankProviderConfig.provider_id)
+    return [
+        APIProviderAvailable(
+            id=item.slug, name=item.name, provider_type=item.provider_type
+        )
+        for item in db.scalars(
+            select(APIProvider)
+            .where(
+                APIProvider.active.is_(True),
+                APIProvider.built_in.is_(False),
+                ~APIProvider.id.in_(assigned_provider_ids),
+            )
+            .order_by(APIProvider.name)
+        )
+    ]
+
+
+def _bank_provider_response(item: BankProviderConfig) -> BankProviderConfigurationResponse:
+    provider = item.provider
+    return BankProviderConfigurationResponse(
+        bank_slug=item.bank_slug,
+        bank_name=item.bank_name,
+        provider_id=provider.id,
+        provider_name=provider.name,
+        provider_type=(
+            "third_party"
+            if provider.built_in or provider.provider_type != "bank"
+            else "official_bank_api"
+        ),
+        temporary_provider=provider.built_in,
+        enabled=item.enabled,
+        connection_status=item.connection_status,
+        configuration_status=item.configuration_status,
+        last_successful_verification_at=item.last_successful_verification_at,
+    )
+
+
+@app.get("/banks/providers", response_model=list[BankProviderChoice])
+def bank_provider_choices(db: Session = Depends(get_db)):
+    configs = db.scalars(
+        select(BankProviderConfig)
+        .join(BankProviderConfig.provider)
+        .where(
+            BankProviderConfig.enabled.is_(True),
+            APIProvider.active.is_(True),
+        )
+        .order_by(BankProviderConfig.bank_name)
+    )
+    return [
+        BankProviderChoice(
+            id=item.bank_slug,
+            name=item.bank_name,
+            provider_name=item.provider.name,
+            enabled=item.enabled,
+        )
+        for item in configs
+    ]
 
 
 @app.get("/admin/api-providers", response_model=list[APIProviderResponse])
 def admin_list_api_providers(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    return [_provider_response(item) for item in db.scalars(select(APIProvider).order_by(APIProvider.name))]
+    return [_provider_response(item) for item in db.scalars(
+        select(APIProvider).order_by(APIProvider.built_in, APIProvider.name)
+    )]
+
+
+@app.get(
+    "/admin/bank-provider-configs",
+    response_model=list[BankProviderConfigurationResponse],
+)
+def admin_list_bank_provider_configs(
+    db: Session = Depends(get_db), _: User = Depends(require_admin)
+):
+    configs = db.scalars(
+        select(BankProviderConfig)
+        .join(BankProviderConfig.provider)
+        .order_by(BankProviderConfig.bank_name)
+    )
+    return [_bank_provider_response(item) for item in configs]
+
+
+@app.patch(
+    "/admin/bank-provider-configs/{bank_slug}",
+    response_model=BankProviderConfigurationResponse,
+)
+def admin_update_bank_provider_config(
+    bank_slug: str,
+    body: BankProviderConfigurationUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    config = db.scalar(
+        select(BankProviderConfig).where(BankProviderConfig.bank_slug == bank_slug)
+    )
+    if config is None:
+        raise HTTPException(status_code=404, detail="Bank provider configuration not found.")
+    provider = db.get(APIProvider, body.provider_id)
+    if provider is None:
+        raise HTTPException(status_code=404, detail="API provider not found.")
+    if body.enabled and not provider.active:
+        raise HTTPException(
+            status_code=422,
+            detail="Activate the selected API provider before enabling it for this bank.",
+        )
+    previous_provider = config.provider
+    previous_provider_id = config.provider_id
+    previous_enabled = config.enabled
+    if provider.id != config.provider_id:
+        config.connection_status = "not_tested"
+        config.last_successful_verification_at = None
+    config.provider = provider
+    config.enabled = body.enabled
+    config.configuration_status = (
+        "configured" if provider.built_in or (provider.response_mapping or {}).get("status")
+        else "incomplete"
+    )
+    if previous_provider_id != provider.id or previous_enabled != body.enabled:
+        db.add(
+            BankProviderConfigurationHistory(
+                bank_config_id=config.id,
+                bank_slug=config.bank_slug,
+                previous_provider_id=previous_provider_id,
+                previous_provider_name=previous_provider.name,
+                provider_id=provider.id,
+                provider_name=provider.name,
+                enabled=body.enabled,
+                changed_by=admin.id,
+            )
+        )
+    db.commit()
+    db.refresh(config)
+    return _bank_provider_response(config)
+
+
+@app.get(
+    "/admin/bank-provider-config-history",
+    response_model=list[BankProviderConfigurationHistoryResponse],
+)
+def admin_bank_provider_config_history(
+    bank_slug: str | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(BankProviderConfigurationHistory)
+    if bank_slug:
+        query = query.where(BankProviderConfigurationHistory.bank_slug == bank_slug)
+    return list(
+        db.scalars(
+            query.order_by(BankProviderConfigurationHistory.changed_at.desc()).limit(500)
+        )
+    )
 
 
 @app.post("/admin/api-providers", response_model=APIProviderResponse, status_code=201)
@@ -937,6 +1176,11 @@ def admin_update_api_provider(provider_id: int, body: APIProviderSubmission, db:
     item = db.get(APIProvider, provider_id)
     if item is None:
         raise HTTPException(status_code=404, detail="API provider not found.")
+    if item.built_in:
+        raise HTTPException(
+            status_code=409,
+            detail="Built-in provider settings are managed by FraudGuard.",
+        )
     has_key = bool(body.api_key) or bool(item.credential and item.credential.api_key_encrypted)
     has_secret = bool(body.api_secret) or bool(item.credential and item.credential.api_secret_encrypted)
     _validate_provider_payload(body, has_key=has_key, has_secret=has_secret)
@@ -958,6 +1202,20 @@ def admin_delete_api_provider(provider_id: int, db: Session = Depends(get_db), _
     item = db.get(APIProvider, provider_id)
     if item is None:
         raise HTTPException(status_code=404, detail="API provider not found.")
+    if item.built_in:
+        raise HTTPException(
+            status_code=409,
+            detail="The built-in Cheki provider cannot be deleted.",
+        )
+    if db.scalar(
+        select(BankProviderConfig.id).where(
+            BankProviderConfig.provider_id == item.id
+        )
+    ) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Reassign this provider from its banks before deleting it.",
+        )
     db.delete(item); db.commit()
     return None
 
@@ -967,9 +1225,29 @@ def admin_test_api_provider(provider_id: int, db: Session = Depends(get_db), _: 
     item = db.get(APIProvider, provider_id)
     if item is None:
         raise HTTPException(status_code=404, detail="API provider not found.")
-    status_value, response_status, message = test_provider_connection(item, item.credential)
+    if item.built_in:
+        try:
+            get_health()
+            status_value, response_status, message = (
+                "reachable",
+                200,
+                "Cheki health endpoint responded. This does not verify a transaction.",
+            )
+        except ChekiError as exc:
+            status_value, response_status, message = (
+                "connection_error",
+                exc.status_code,
+                str(exc),
+            )
+    else:
+        status_value, response_status, message = test_provider_connection(item, item.credential)
     item.connection_status = "reachable_unverified" if status_value == "reachable" else status_value
     item.last_tested_at = datetime.now(timezone.utc)
+    db.execute(
+        update(BankProviderConfig)
+        .where(BankProviderConfig.provider_id == item.id)
+        .values(connection_status=item.connection_status)
+    )
     db.commit()
     return ProviderConnectionTest(status=status_value, response_status=response_status, message=message)
 
@@ -1052,8 +1330,27 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         raise HTTPException(status_code=400, detail="Invalid evidence URL.")
     tx_reference = body.reference
     has_receipt_identifier = bool(body.reference or body.qr_data)
-    dynamic_provider = db.scalar(select(APIProvider).where(APIProvider.slug == body.bank)) if body.bank else None
-    provider_display_name = dynamic_provider.name if dynamic_provider else body.bank
+    bank_config = (
+        db.scalar(
+            select(BankProviderConfig).where(BankProviderConfig.bank_slug == body.bank)
+        )
+        if body.bank
+        else None
+    )
+    dynamic_provider = (
+        bank_config.provider
+        if bank_config
+        else db.scalar(select(APIProvider).where(APIProvider.slug == body.bank))
+        if body.bank
+        else None
+    )
+    provider_display_name = (
+        bank_config.bank_slug
+        if bank_config
+        else dynamic_provider.name
+        if dynamic_provider
+        else body.bank
+    )
     if tx_reference and body.bank and body.amount is not None:
         same_event = db.scalar(select(Transaction).where(
             Transaction.user_id == user.id, Transaction.kind == "receipt",
@@ -1075,13 +1372,50 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
             return same_qr
     provider_history = None
     try:
-        if dynamic_provider:
-            if not dynamic_provider.active:
+        if bank_config and not bank_config.enabled:
+            unavailable_message = "Verification for this bank is disabled by the administrator."
+            result = ChekiResult(
+                False, False, False, None,
+                {"verification_status": "unable_to_verify"},
+                [unavailable_message],
+            )
+        elif dynamic_provider and not dynamic_provider.active:
+            unavailable_message = "This provider is inactive in FraudGuard."
+            result = ChekiResult(
+                False, False, False, None,
+                {"verification_status": "unable_to_verify"},
+                [unavailable_message],
+            )
+        else:
+            unavailable_message = None
+        if unavailable_message is not None:
+            if dynamic_provider:
+                result.details.update({
+                    "provider_id": dynamic_provider.id,
+                    "provider_name": dynamic_provider.name,
+                    "bank": body.bank,
+                })
+                provider_id = dynamic_provider.id
+                history_provider_name = dynamic_provider.name
+            else:
+                provider_id = None
+                history_provider_name = provider_display_name or "Unspecified provider"
+            provider_history = APIVerificationHistory(
+                provider_id=provider_id,
+                provider_name=history_provider_name,
+                bank_slug=body.bank,
+                transaction_reference=tx_reference,
+                status="unable_to_verify",
+                error_details=unavailable_message,
+                user_id=user.id,
+            )
+        elif dynamic_provider and not dynamic_provider.built_in:
+            if not has_receipt_identifier:
                 from .provider_connector import ConnectorResult
-                connector_result = ConnectorResult("unable_to_verify", None, None, {}, "This provider is inactive in FraudGuard.")
-            elif not has_receipt_identifier:
-                from .provider_connector import ConnectorResult
-                connector_result = ConnectorResult("unable_to_verify", None, None, {}, "Enter a transaction reference or QR data for verification.")
+                connector_result = ConnectorResult(
+                    "unable_to_verify", None, None, {},
+                    "Enter a transaction reference or QR data for verification.",
+                )
             else:
                 connector_result = verify_provider_transaction(
                     dynamic_provider, dynamic_provider.credential, reference=body.reference,
@@ -1092,15 +1426,62 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
                 connector_result.status == "verified", False,
                 connector_result.status == "verified", connector_result.amount,
                 {**connector_result.details, "verification_status": connector_result.status,
-                 "provider_id": dynamic_provider.id}, [connector_result.message],
+                 "provider_id": dynamic_provider.id,
+                 "provider_name": dynamic_provider.name,
+                 "bank": body.bank}, [connector_result.message],
             )
             provider_history = APIVerificationHistory(
                 provider_id=dynamic_provider.id, provider_name=dynamic_provider.name,
+                bank_slug=body.bank,
                 transaction_reference=tx_reference, status=connector_result.status,
                 response_status=connector_result.response_status,
                 error_details=connector_result.message if connector_result.status in {
                     "not_verified", "unable_to_verify", "connection_error"
                 } else None,
+                user_id=user.id,
+            )
+        elif dynamic_provider and dynamic_provider.built_in and body.bank:
+            if not has_receipt_identifier:
+                result = ChekiResult(
+                    False, False, False, None,
+                    {"verification_status": "unable_to_verify"},
+                    ["Enter a transaction reference or QR data for verification."],
+                )
+                cheki_status = "unable_to_verify"
+                response_status = None
+            else:
+                result = verify_with_cheki(
+                    body.bank,
+                    body.reference,
+                    account_number=body.account_number,
+                    phone_number=body.phone_number,
+                    qr_data=body.qr_data,
+                )
+                cheki_confirmed = (
+                    result.verified and not result.decoded_only and not result.parsed
+                )
+                cheki_status = "verified" if cheki_confirmed else "unable_to_verify"
+                response_status = result.response_status
+            result.details.update({
+                "verification_status": cheki_status,
+                "provider_id": dynamic_provider.id,
+                "provider_name": dynamic_provider.name,
+                "provider_type": "third_party",
+                "temporary_provider": True,
+                "bank": body.bank,
+            })
+            provider_history = APIVerificationHistory(
+                provider_id=dynamic_provider.id,
+                provider_name=dynamic_provider.name,
+                bank_slug=body.bank,
+                transaction_reference=tx_reference,
+                status=cheki_status,
+                response_status=response_status,
+                error_details=(
+                    result.reasons[0][:1000]
+                    if cheki_status != "verified" and result.reasons
+                    else None
+                ),
                 user_id=user.id,
             )
         elif body.bank:
@@ -1121,13 +1502,15 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         result = ChekiResult(False, False, False, None,
             {"verification_status": fallback_status}, [fallback_message])
         provider_history = APIVerificationHistory(
-            provider_id=None, provider_name=provider_display_name or "Unspecified provider",
+            provider_id=dynamic_provider.id if dynamic_provider else None,
+            provider_name=dynamic_provider.name if dynamic_provider else provider_display_name or "Unspecified provider",
+            bank_slug=body.bank,
             transaction_reference=tx_reference, status=fallback_status,
             response_status=exc.status_code, error_details=fallback_message[:1000], user_id=user.id,
         )
 
     amount = float(result.amount if result.amount is not None else (body.amount or 0.0))
-    verified = bool(result.verified) and not result.decoded_only
+    verified = bool(result.verified) and not result.decoded_only and not result.parsed
     reasons = list(result.reasons)
     extra_points = 0
     entered_amount_mismatch = False
@@ -1146,6 +1529,25 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         account_age_days=365, transactions_24h=0, new_recipient=False, sim_changed=False,
     )
     verification_details = dict(result.details or {})
+    if bank_config:
+        verification_details["bank_name"] = bank_config.bank_name
+    if entered_amount_mismatch and (bank_config or dynamic_provider):
+        verification_details["verification_status"] = "not_verified"
+        if provider_history:
+            provider_history.status = "not_verified"
+            provider_history.error_details = (
+                "Provider confirmed a transaction, but its amount does not match the submitted amount."
+            )
+    if bank_config:
+        final_status = str(
+            verification_details.get("verification_status")
+            or ("verified" if verified else "unable_to_verify")
+        )
+        bank_config.connection_status = (
+            "connected" if final_status == "verified" else final_status
+        )
+        if final_status == "verified":
+            bank_config.last_successful_verification_at = datetime.now(timezone.utc)
     if body.evidence_url:
         verification_details["evidence_url"] = body.evidence_url
     if qr_data_hash:
@@ -1166,7 +1568,9 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
     duplicate_hash = bool(image_hash and any((t.verification_details or {}).get("receipt_sha256") == image_hash for t in history))
     findings = payment_rules(provider=body.bank, reference=body.reference or ("QR data supplied" if body.qr_data else None), amount=amount,
         existing_duplicate=duplicate_ref, velocity=len(recent),
-        failed_attempts=sum(t.verification_status == "unverified" for t in recent))
+        failed_attempts=sum(t.verification_status in {
+            "unverified", "not_verified", "unable_to_verify", "connection_error"
+        } for t in recent))
     findings += receipt_rules(image_hash=image_hash, duplicate_hash=duplicate_hash,
         entered_amount=body.amount, actual_amount=amount,
         required_missing=(["provider"] if not body.bank else []) + (["transaction reference or QR data"] if not has_receipt_identifier else []) + (["valid transaction amount"] if amount <= 0 else []))
@@ -1179,7 +1583,7 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         provider_history = APIVerificationHistory(
             provider_id=None, provider_name=provider_display_name or "Unspecified provider",
             transaction_reference=tx_reference, status=legacy_status,
-            response_status=None,
+            bank_slug=body.bank, response_status=result.response_status,
             error_details=(reasons[0][:1000] if reasons and legacy_status != "verified" else None),
             user_id=user.id,
         )
@@ -1189,7 +1593,7 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
     standard_status = verification_details.get("verification_status")
     # Preserve the established transaction status contract for legacy Cheki callers;
     # registered connectors expose their richer normalized status directly.
-    verification_status = (standard_status if dynamic_provider and standard_status
+    verification_status = (standard_status if dynamic_provider and not dynamic_provider.built_in and standard_status
                            else "verified" if verified else "unverified")
     item = Transaction(
         user_id=user.id, kind="receipt", provider=provider_display_name, reference=tx_reference,

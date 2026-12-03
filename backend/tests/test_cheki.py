@@ -30,6 +30,7 @@ class ChekiClientTests(unittest.TestCase):
 
         self.assertTrue(result.verified)
         self.assertEqual(result.amount, 1250.5)
+        self.assertEqual(result.response_status, 200)
         self.assertEqual(result.details["receiverName"], "TIGIST")
         self.assertEqual(
             post.call_args.kwargs["json"],
@@ -52,6 +53,7 @@ class ChekiClientTests(unittest.TestCase):
         result = verify_with_cheki("boa", "AB12345678", account_number="12345")
 
         self.assertFalse(result.verified)
+        self.assertEqual(result.response_status, 200)
         self.assertTrue(result.decoded_only)
 
     @patch("app.cheki.httpx.post")
@@ -69,6 +71,7 @@ class ChekiClientTests(unittest.TestCase):
         result = verify_with_cheki("telebirr", "DET0SAMPLE")
 
         self.assertFalse(result.verified)
+        self.assertEqual(result.response_status, 502)
         self.assertEqual(
             result.details["fallbackUrl"], "https://official.example/receipt"
         )

@@ -204,6 +204,138 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(history.status_code, 200, history.text)
         self.assertEqual(history.json()[0]["status"], "verified")
 
+    def test_bank_provider_defaults_are_independent_and_cheki_results_are_saved(self) -> None:
+        from dataclasses import replace
+        from app.cheki import ChekiResult
+        from app.config import settings as current_settings
+
+        with patch(
+            "app.main.settings",
+            replace(
+                current_settings,
+                admin_emails=frozenset({"bank-config-admin@example.com"}),
+            ),
+        ):
+            admin_token = self.register("bank-config-admin@example.com")
+        user_token = self.register("bank-config-user@example.com")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+
+        configs_response = self.client.get(
+            "/admin/bank-provider-configs", headers=admin_headers
+        )
+        self.assertEqual(configs_response.status_code, 200, configs_response.text)
+        configs = configs_response.json()
+        self.assertEqual(len(configs), 8)
+        self.assertEqual(
+            {item["bank_slug"] for item in configs},
+            {"cbe", "awash", "dashen", "boa", "wegagen", "hibret", "nib", "zemen"},
+        )
+        self.assertTrue(all(item["temporary_provider"] for item in configs))
+        cheki_id = configs[0]["provider_id"]
+        self.assertTrue(all(item["provider_id"] == cheki_id for item in configs))
+
+        with patch(
+            "app.main.verify_with_cheki",
+            return_value=ChekiResult(
+                True, False, False, 120, {"receiverName": "TEST"}, ["Confirmed."]
+            ),
+        ) as verify:
+            result = self.client.post(
+                "/transactions/verify",
+                headers=user_headers,
+                json={"bank": "cbe", "reference": "CBE-DEFAULT", "amount": 120},
+            )
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertEqual(result.json()["verification_status"], "verified")
+        self.assertEqual(
+            result.json()["verification_details"]["provider_name"],
+            "Cheki (Temporary Provider)",
+        )
+        verify.assert_called_once_with(
+            "cbe", "CBE-DEFAULT", account_number=None, phone_number=None, qr_data=None
+        )
+
+        created = self.client.post(
+            "/admin/api-providers",
+            headers=admin_headers,
+            json={
+                "name": "CBE Official API",
+                "provider_type": "bank",
+                "base_url": "https://cbe-provider.example",
+                "verification_endpoint": "/verify",
+                "active": True,
+                "response_mapping": {"status": "status"},
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        cbe = self.client.patch(
+            "/admin/bank-provider-configs/cbe",
+            headers=admin_headers,
+            json={"provider_id": created.json()["id"], "enabled": True},
+        )
+        self.assertEqual(cbe.status_code, 200, cbe.text)
+        self.assertEqual(cbe.json()["provider_type"], "official_bank_api")
+        self.assertFalse(cbe.json()["temporary_provider"])
+        config_history = self.client.get(
+            "/admin/bank-provider-config-history?bank_slug=cbe",
+            headers=admin_headers,
+        )
+        self.assertEqual(config_history.status_code, 200, config_history.text)
+        self.assertEqual(
+            config_history.json()[0]["previous_provider_name"],
+            "Cheki (Temporary Provider)",
+        )
+        self.assertEqual(
+            config_history.json()[0]["provider_name"], "CBE Official API"
+        )
+        refreshed = self.client.get(
+            "/admin/bank-provider-configs", headers=admin_headers
+        ).json()
+        awash = next(item for item in refreshed if item["bank_slug"] == "awash")
+        self.assertEqual(awash["provider_id"], cheki_id)
+        self.assertTrue(awash["temporary_provider"])
+
+        disabled = self.client.patch(
+            "/admin/bank-provider-configs/awash",
+            headers=admin_headers,
+            json={"provider_id": cheki_id, "enabled": False},
+        )
+        self.assertEqual(disabled.status_code, 200, disabled.text)
+        choices = self.client.get("/banks/providers").json()
+        self.assertNotIn("awash", {item["id"] for item in choices})
+        for bank_slug in ("cbe", "awash"):
+            self.client.patch(
+                f"/admin/bank-provider-configs/{bank_slug}",
+                headers=admin_headers,
+                json={"provider_id": cheki_id, "enabled": True},
+            )
+
+    @patch("app.main.verify_with_cheki")
+    def test_parsed_cheki_receipt_is_not_marked_verified(self, verify) -> None:
+        from app.cheki import ChekiResult
+
+        verify.return_value = ChekiResult(
+            True,
+            False,
+            True,
+            100,
+            {"parsed": True},
+            ["Receipt text was parsed but not confirmed by the bank."],
+        )
+        token = self.register("parsed-receipt@example.com")
+        response = self.client.post(
+            "/transactions/verify",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"bank": "cbe", "reference": "PARSED-ONLY"},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["verification_status"], "unverified")
+        self.assertEqual(
+            response.json()["verification_details"]["verification_status"],
+            "unable_to_verify",
+        )
+
     @patch("app.main.verify_with_cheki")
     def test_geo_blocked_receipt_is_not_marked_verified(self, verify) -> None:
         from app.cheki import ChekiResult
@@ -556,7 +688,7 @@ class ApiTests(unittest.TestCase):
         verify.side_effect = lambda bank, reference, **kwargs: ChekiResult(
             verified=True,
             decoded_only=False,
-            parsed=True,
+            parsed=False,
             amount={
                 "DIFF-REF": 110,
                 "DUP-REF": 250,

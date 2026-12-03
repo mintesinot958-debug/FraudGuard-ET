@@ -259,6 +259,11 @@ class BackendApi {
     return (data['banks'] as List).cast<Map<String, dynamic>>();
   }
 
+  Future<List<Map<String, dynamic>>> bankProviderChoices() async {
+    final data = await _request('GET', '/banks/providers') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
   Future<Map<String, dynamic>> scoreTransfer(
       {required double amount,
       required int hour,
@@ -284,7 +289,8 @@ class BackendApi {
     return await _request('POST', '/transactions/sms', body: {
       'body': body,
       if (sender != null && sender.isNotEmpty) 'sender': sender,
-      if (receivedAt != null) 'received_at': receivedAt.toUtc().toIso8601String(),
+      if (receivedAt != null)
+        'received_at': receivedAt.toUtc().toIso8601String(),
     }) as Map<String, dynamic>;
   }
 
@@ -298,10 +304,27 @@ class BackendApi {
     return data.cast<Map<String, dynamic>>();
   }
 
-  Future<Map<String, dynamic>> saveApiProvider(
-      Map<String, Object?> body, {int? id}) async {
-    return await _request(id == null ? 'POST' : 'PATCH',
-      id == null ? '/admin/api-providers' : '/admin/api-providers/$id', body: body,
+  Future<List<Map<String, dynamic>>> bankProviderConfigs() async {
+    final data =
+        await _request('GET', '/admin/bank-provider-configs') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> saveBankProviderConfig(
+      String bankSlug, int providerId, bool enabled) async {
+    return await _request(
+      'PATCH',
+      '/admin/bank-provider-configs/$bankSlug',
+      body: {'provider_id': providerId, 'enabled': enabled},
+    ) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> saveApiProvider(Map<String, Object?> body,
+      {int? id}) async {
+    return await _request(
+      id == null ? 'POST' : 'PATCH',
+      id == null ? '/admin/api-providers' : '/admin/api-providers/$id',
+      body: body,
     ) as Map<String, dynamic>;
   }
 
@@ -320,7 +343,10 @@ class BackendApi {
   }
 
   Future<List<Map<String, dynamic>>> apiVerificationHistory({
-    int? providerId, String? status, DateTime? dateFrom, DateTime? dateTo,
+    int? providerId,
+    String? status,
+    DateTime? dateFrom,
+    DateTime? dateTo,
   }) async {
     final query = <String, String>{
       if (providerId != null) 'provider_id': '$providerId',

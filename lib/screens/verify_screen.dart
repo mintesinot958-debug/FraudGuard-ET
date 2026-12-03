@@ -1,6 +1,6 @@
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
-import 'dart:typed_data';
+import 'package:flutter/services.dart';
 import 'package:camera/camera.dart';
 import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
@@ -38,6 +38,31 @@ class _VerifyScreenState extends State<VerifyScreen> {
   Future<List<Map<String, dynamic>>> _loadProviderChoices() async {
     List<Map<String, dynamic>> choices = [];
     try {
+      final configuredBanks = await BackendApi.instance.bankProviderChoices();
+      choices = configuredBanks
+          .map((bank) => <String, dynamic>{
+                'id': bank['id'],
+                'name': bank['name'],
+                'status': 'live',
+                'formats': const ['configured_bank_provider'],
+                'provider_name': bank['provider_name'],
+              })
+          .toList();
+      final dynamicProviders = await BackendApi.instance.availableProviders();
+      for (final provider in dynamicProviders) {
+        if (choices.any((item) => item['id'] == provider['id'])) continue;
+        choices.add({
+          'id': provider['id'],
+          'name': provider['name'],
+          'status': 'live',
+          'formats': const ['registered_api'],
+        });
+      }
+      return choices;
+    } catch (_) {
+      // Older backend deployments still provide the legacy provider directory.
+    }
+    try {
       choices = await BackendApi.instance.chekiBanks();
     } catch (_) {
       // Registered providers remain usable if the legacy directory is offline.
@@ -51,7 +76,8 @@ class _VerifyScreenState extends State<VerifyScreen> {
           'status': 'live',
           'formats': const ['registered_api'],
         };
-        final existing = choices.indexWhere((item) => item['id'] == provider['id']);
+        final existing =
+            choices.indexWhere((item) => item['id'] == provider['id']);
         if (existing < 0) {
           choices.add(choice);
         } else {
@@ -236,10 +262,13 @@ class _VerifyScreenState extends State<VerifyScreen> {
         setState(() => res = result);
         final score = (result['risk_score'] as num?)?.toInt() ?? 0;
         final details = result['verification_details'] as Map<String, dynamic>?;
-        final triggered = details?['triggered_rules'] as List<dynamic>? ?? const [];
+        final triggered =
+            details?['triggered_rules'] as List<dynamic>? ?? const [];
         if (score >= 20 || triggered.isNotEmpty) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Suspicious payment activity detected (risk $score/100). Review the triggered rules below.')),
+            SnackBar(
+                content: Text(
+                    'Suspicious payment activity detected (risk $score/100). Review the triggered rules below.')),
           );
         }
       }
@@ -262,7 +291,8 @@ class _VerifyScreenState extends State<VerifyScreen> {
     final riskScore = r == null ? 0 : (r['risk_score'] as num).toInt();
     final verificationDetails =
         r?['verification_details'] as Map<String, dynamic>? ?? {};
-    final externalStatus = verificationDetails['verification_status'] as String?;
+    final externalStatus =
+        verificationDetails['verification_status'] as String?;
 
     final (label, color) = r == null
         ? ('', Colors.grey)
@@ -275,7 +305,11 @@ class _VerifyScreenState extends State<VerifyScreen> {
                     'connection_error' => 'Provider connection error',
                     _ => L.t('unverified'),
                   },
-            verified ? Colors.green : externalStatus == 'pending' ? Colors.orange : Colors.red
+            verified
+                ? Colors.green
+                : externalStatus == 'pending'
+                    ? Colors.orange
+                    : Colors.red
           );
     final reasons = r == null
         ? <String>[]
@@ -545,11 +579,20 @@ class _LiveCameraScannerState extends State<LiveCameraScanner> {
         (camera) => camera.lensDirection == CameraLensDirection.back,
         orElse: () => cameras.first,
       );
+      final platform = defaultTargetPlatform;
+      if (platform != TargetPlatform.android &&
+          platform != TargetPlatform.iOS) {
+        throw UnsupportedError(
+          'Live scanning is supported on Android and iOS only.',
+        );
+      }
       final controller = CameraController(
         backCamera,
         ResolutionPreset.high,
         enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.yuv420,
+        imageFormatGroup: platform == TargetPlatform.android
+            ? ImageFormatGroup.nv21
+            : ImageFormatGroup.bgra8888,
       );
       await controller.initialize();
       if (!mounted) {
@@ -561,54 +604,80 @@ class _LiveCameraScannerState extends State<LiveCameraScanner> {
         _initializing = false;
       });
       await controller.startImageStream(_processFrame);
-    } catch (_) {
+    } catch (error) {
+      debugPrint('Live camera initialization failed: $error');
       if (mounted) {
         setState(() {
           _initializing = false;
-          _error = 'Could not start the camera.';
+          _error =
+              'Could not start the camera. Check camera permission and try again.';
         });
       }
     }
   }
 
-  InputImageRotation _rotationForSensor(int sensorOrientation) {
-    switch (sensorOrientation) {
-      case 90:
-        return InputImageRotation.rotation90deg;
-      case 180:
-        return InputImageRotation.rotation180deg;
-      case 270:
-        return InputImageRotation.rotation270deg;
-      default:
-        return InputImageRotation.rotation0deg;
+  static const _orientations = {
+    DeviceOrientation.portraitUp: 0,
+    DeviceOrientation.landscapeLeft: 90,
+    DeviceOrientation.portraitDown: 180,
+    DeviceOrientation.landscapeRight: 270,
+  };
+
+  InputImageRotation? _rotationForCamera() {
+    final controller = _controller;
+    if (controller == null) return null;
+    final sensorOrientation = controller.description.sensorOrientation;
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return InputImageRotationValue.fromRawValue(sensorOrientation);
     }
+    if (defaultTargetPlatform != TargetPlatform.android) return null;
+
+    var rotationCompensation =
+        _orientations[controller.value.deviceOrientation];
+    if (rotationCompensation == null) return null;
+    if (controller.description.lensDirection == CameraLensDirection.front) {
+      rotationCompensation = (sensorOrientation + rotationCompensation) % 360;
+    } else {
+      rotationCompensation =
+          (sensorOrientation - rotationCompensation + 360) % 360;
+    }
+    return InputImageRotationValue.fromRawValue(rotationCompensation);
   }
 
   InputImage? _inputImageFromFrame(CameraImage image) {
     final format = InputImageFormatValue.fromRawValue(image.format.raw);
-    if (format == null) return null;
-    final allBytes = <int>[];
-    for (final plane in image.planes) {
-      allBytes.addAll(plane.bytes);
+    final rotation = _rotationForCamera();
+    if (format == null ||
+        rotation == null ||
+        (defaultTargetPlatform == TargetPlatform.android &&
+            format != InputImageFormat.nv21) ||
+        (defaultTargetPlatform == TargetPlatform.iOS &&
+            format != InputImageFormat.bgra8888) ||
+        image.planes.length != 1) {
+      return null;
     }
-    final sensorOrientation = _controller?.description.sensorOrientation ?? 0;
+    final plane = image.planes.first;
     return InputImage.fromBytes(
-      bytes: Uint8List.fromList(allBytes),
+      bytes: plane.bytes,
       metadata: InputImageMetadata(
         size: Size(image.width.toDouble(), image.height.toDouble()),
-        rotation: _rotationForSensor(sensorOrientation),
+        rotation: rotation,
         format: format,
-        bytesPerRow: image.planes.first.bytesPerRow,
+        bytesPerRow: plane.bytesPerRow,
       ),
     );
   }
 
   Future<void> _processFrame(CameraImage image) async {
-    if (_processing || !mounted) return;
+    if (_processing || !mounted || _error != null) return;
     _processing = true;
     try {
       final inputImage = _inputImageFromFrame(image);
-      if (inputImage == null) return;
+      if (inputImage == null) {
+        throw const FormatException(
+          'Camera returned an unsupported image format for ML Kit.',
+        );
+      }
 
       final barcodes = await _barcodeScanner.processImage(inputImage);
       if (barcodes.isNotEmpty) {
@@ -642,8 +711,22 @@ class _LiveCameraScannerState extends State<LiveCameraScanner> {
           });
         }
       }
-    } catch (_) {
-      // Keep the preview active; the next frame will retry scanning.
+    } catch (error) {
+      debugPrint('Live camera frame processing failed: $error');
+      if (mounted) {
+        setState(() {
+          _error =
+              'Could not process camera frames. Close the scanner and retry.';
+        });
+      }
+      final controller = _controller;
+      if (controller?.value.isStreamingImages == true) {
+        try {
+          await controller!.stopImageStream();
+        } catch (stopError) {
+          debugPrint('Could not stop the camera image stream: $stopError');
+        }
+      }
     } finally {
       _processing = false;
     }

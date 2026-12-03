@@ -4,7 +4,6 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../l10n.dart';
 import '../services/backend_api.dart';
-import 'api_provider_management_screen.dart';
 
 class AdminManagementScreen extends StatefulWidget {
   const AdminManagementScreen({super.key});
@@ -360,206 +359,188 @@ class _AdminManagementScreenState extends State<AdminManagementScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text(L.t('admin_panel')),
-          actions: [
-            IconButton(onPressed: _refreshData, icon: const Icon(Icons.refresh))
-          ],
-          bottom: TabBar(
-            tabs: [
-              const Tab(icon: Icon(Icons.hub_outlined), text: 'API Providers'),
-              Tab(icon: Icon(Icons.school_outlined), text: L.t('education')),
-            ],
-          ),
-        ),
-        body: _loading
-            ? const Center(child: CircularProgressIndicator())
-            : TabBarView(
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(L.t('admin_panel')),
+        actions: [
+          IconButton(onPressed: _refreshData, icon: const Icon(Icons.refresh))
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const ApiProviderManagementScreen(),
-                  SingleChildScrollView(
-                    padding: const EdgeInsets.all(20),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(L.t('create_education_content'),
-                            style: TextStyle(
-                                fontSize: 18, fontWeight: FontWeight.bold)),
-                        const SizedBox(height: 16),
-                        DropdownButtonFormField<String>(
-                          initialValue: _selectedPostType,
-                          decoration: InputDecoration(
-                            labelText: L.t('post_type'),
-                            prefixIcon: Icon(Icons.article_outlined),
-                          ),
-                          items: [
-                            DropdownMenuItem(
-                              value: 'video',
-                              child: Text(L.t('video')),
-                            ),
-                            DropdownMenuItem(
-                              value: 'text',
-                              child: Text(L.t('text_only')),
-                            ),
-                            DropdownMenuItem(
-                              value: 'image',
-                              child: Text(L.t('image_based')),
-                            ),
-                          ],
-                          onChanged: (value) {
-                            if (value != null) {
-                              setState(() => _selectedPostType = value);
-                            }
-                          },
-                        ),
-                        const SizedBox(height: 12),
-                        TextField(
-                            controller: _titleController,
-                            decoration: InputDecoration(
-                                labelText: L.t('title'),
-                                prefixIcon: Icon(Icons.title))),
-                        if (_selectedPostType == 'video') ...[
-                          const SizedBox(height: 12),
-                          TextField(
-                              controller: _urlController,
-                              decoration: InputDecoration(
-                                  labelText: L.t('video_url'),
-                                  prefixIcon: Icon(Icons.link))),
-                          Center(
-                              child: Padding(
-                                  padding:
-                                      const EdgeInsets.symmetric(vertical: 8),
-                                  child: Text(L.t('or')))),
-                          OutlinedButton.icon(
-                            onPressed: _pickVideo,
-                            icon: Icon(
-                                _videoFile == null
-                                    ? Icons.upload_file
-                                    : Icons.check_circle,
-                                color:
-                                    _videoFile != null ? Colors.green : null),
-                            label: Text(_videoFile == null
-                                ? L.t('upload_mp4_phone')
-                                : L.t('file_selected')),
-                          ),
-                        ],
-                        if (_selectedPostType == 'image') ...[
-                          const SizedBox(height: 12),
-                          OutlinedButton.icon(
-                            onPressed: _pickImage,
-                            icon: Icon(
-                              _imageFile == null
-                                  ? Icons.image_outlined
-                                  : Icons.check_circle,
-                              color: _imageFile == null ? null : Colors.green,
-                            ),
-                            label: Text(
-                              _imageFile == null
-                                  ? L.t('choose_image')
-                                  : L.t('image_selected'),
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 12),
-                        if (_selectedPostType != 'video')
-                          TextField(
-                            controller: _descController,
-                            minLines: 3,
-                            maxLines: 8,
-                            decoration: InputDecoration(
-                              labelText: _selectedPostType == 'text'
-                                  ? L.t('education_text')
-                                  : L.t('caption_optional'),
-                              alignLabelWithHint: true,
-                              prefixIcon: const Icon(Icons.description),
-                            ),
-                          )
-                        else
-                          TextField(
-                              controller: _descController,
-                              decoration: InputDecoration(
-                                  labelText: L.t('description'),
-                                  prefixIcon: Icon(Icons.description))),
-                        const SizedBox(height: 12),
-                        DropdownButtonFormField<String>(
-                          initialValue: _selectedCategory,
-                          decoration: InputDecoration(
-                              labelText: L.t('category'),
-                              prefixIcon: Icon(Icons.category)),
-                          items: ['general', 'cbe', 'telebirr', 'security']
-                              .map((c) => DropdownMenuItem(
-                                  value: c, child: Text(_categoryLabel(c))))
-                              .toList(),
-                          onChanged: (v) {
-                            if (v != null) {
-                              setState(() => _selectedCategory = v);
-                            }
-                          },
-                        ),
-                        const SizedBox(height: 24),
-                        FilledButton(
-                          onPressed: _publishEducation,
-                          child: Text(
-                            _selectedPostType == 'video'
-                                ? L.t('publish_video_ai')
-                                : L.t('publish_post'),
-                          ),
-                        ),
-                        const Divider(height: 60),
-                        Text(L.t('manage_education'),
-                            style: TextStyle(
-                                fontSize: 18, fontWeight: FontWeight.bold)),
-                        const SizedBox(height: 12),
-                        if (_videos.isEmpty)
-                          Center(
-                              child: Padding(
-                                  padding: EdgeInsets.all(20),
-                                  child: Text(L.t('no_education_published'))))
-                        else
-                          for (final video in _videos)
-                            Card(
-                              margin: const EdgeInsets.only(bottom: 8),
-                              child: ListTile(
-                                title: Text(video['title']),
-                                subtitle: Text(
-                                  '${_postTypeLabel(video['post_type'] as String? ?? 'video')} • ${_categoryLabel(video['category'].toString())}',
-                                ),
-                                leading: _educationPreview(video),
-                                onTap: (video['post_type'] as String? ??
-                                                'video') ==
-                                            'video' &&
-                                        (video['video_url'] as String? ?? '')
-                                            .isNotEmpty
-                                    ? () => _viewVideo(video['video_url'])
-                                    : null,
-                                trailing: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    IconButton(
-                                      icon: const Icon(Icons.edit_outlined),
-                                      onPressed: () => _editEducation(video),
-                                      tooltip: L.t('edit_post'),
-                                    ),
-                                    IconButton(
-                                      icon: const Icon(Icons.delete_outline,
-                                          color: Colors.red),
-                                      onPressed: () =>
-                                          _deleteVideo(video['id']),
-                                      tooltip: L.t('delete_post'),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                      ],
+                  Text(L.t('create_education_content'),
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 16),
+                  DropdownButtonFormField<String>(
+                    initialValue: _selectedPostType,
+                    decoration: InputDecoration(
+                      labelText: L.t('post_type'),
+                      prefixIcon: Icon(Icons.article_outlined),
+                    ),
+                    items: [
+                      DropdownMenuItem(
+                        value: 'video',
+                        child: Text(L.t('video')),
+                      ),
+                      DropdownMenuItem(
+                        value: 'text',
+                        child: Text(L.t('text_only')),
+                      ),
+                      DropdownMenuItem(
+                        value: 'image',
+                        child: Text(L.t('image_based')),
+                      ),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) {
+                        setState(() => _selectedPostType = value);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                      controller: _titleController,
+                      decoration: InputDecoration(
+                          labelText: L.t('title'),
+                          prefixIcon: Icon(Icons.title))),
+                  if (_selectedPostType == 'video') ...[
+                    const SizedBox(height: 12),
+                    TextField(
+                        controller: _urlController,
+                        decoration: InputDecoration(
+                            labelText: L.t('video_url'),
+                            prefixIcon: Icon(Icons.link))),
+                    Center(
+                        child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Text(L.t('or')))),
+                    OutlinedButton.icon(
+                      onPressed: _pickVideo,
+                      icon: Icon(
+                          _videoFile == null
+                              ? Icons.upload_file
+                              : Icons.check_circle,
+                          color: _videoFile != null ? Colors.green : null),
+                      label: Text(_videoFile == null
+                          ? L.t('upload_mp4_phone')
+                          : L.t('file_selected')),
+                    ),
+                  ],
+                  if (_selectedPostType == 'image') ...[
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: _pickImage,
+                      icon: Icon(
+                        _imageFile == null
+                            ? Icons.image_outlined
+                            : Icons.check_circle,
+                        color: _imageFile == null ? null : Colors.green,
+                      ),
+                      label: Text(
+                        _imageFile == null
+                            ? L.t('choose_image')
+                            : L.t('image_selected'),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  if (_selectedPostType != 'video')
+                    TextField(
+                      controller: _descController,
+                      minLines: 3,
+                      maxLines: 8,
+                      decoration: InputDecoration(
+                        labelText: _selectedPostType == 'text'
+                            ? L.t('education_text')
+                            : L.t('caption_optional'),
+                        alignLabelWithHint: true,
+                        prefixIcon: const Icon(Icons.description),
+                      ),
+                    )
+                  else
+                    TextField(
+                        controller: _descController,
+                        decoration: InputDecoration(
+                            labelText: L.t('description'),
+                            prefixIcon: Icon(Icons.description))),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue: _selectedCategory,
+                    decoration: InputDecoration(
+                        labelText: L.t('category'),
+                        prefixIcon: Icon(Icons.category)),
+                    items: ['general', 'cbe', 'telebirr', 'security']
+                        .map((c) => DropdownMenuItem(
+                            value: c, child: Text(_categoryLabel(c))))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() => _selectedCategory = v);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 24),
+                  FilledButton(
+                    onPressed: _publishEducation,
+                    child: Text(
+                      _selectedPostType == 'video'
+                          ? L.t('publish_video_ai')
+                          : L.t('publish_post'),
                     ),
                   ),
+                  const Divider(height: 60),
+                  Text(L.t('manage_education'),
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 12),
+                  if (_videos.isEmpty)
+                    Center(
+                        child: Padding(
+                            padding: EdgeInsets.all(20),
+                            child: Text(L.t('no_education_published'))))
+                  else
+                    for (final video in _videos)
+                      Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        child: ListTile(
+                          title: Text(video['title']),
+                          subtitle: Text(
+                            '${_postTypeLabel(video['post_type'] as String? ?? 'video')} • ${_categoryLabel(video['category'].toString())}',
+                          ),
+                          leading: _educationPreview(video),
+                          onTap: (video['post_type'] as String? ?? 'video') ==
+                                      'video' &&
+                                  (video['video_url'] as String? ?? '')
+                                      .isNotEmpty
+                              ? () => _viewVideo(video['video_url'])
+                              : null,
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.edit_outlined),
+                                onPressed: () => _editEducation(video),
+                                tooltip: L.t('edit_post'),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline,
+                                    color: Colors.red),
+                                onPressed: () => _deleteVideo(video['id']),
+                                tooltip: L.t('delete_post'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                 ],
               ),
-      ),
+            ),
     );
   }
 }

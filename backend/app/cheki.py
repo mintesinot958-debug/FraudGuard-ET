@@ -28,6 +28,7 @@ class ChekiResult:
     amount: float | None
     details: dict[str, Any]
     reasons: list[str]
+    response_status: int | None = None
 
 
 def _response_object(response: httpx.Response) -> dict[str, Any]:
@@ -123,6 +124,7 @@ def verify_with_cheki(
                     else []
                 ),
             ],
+            response_status=response.status_code,
         )
     if response.status_code == 422:
         return ChekiResult(
@@ -136,6 +138,7 @@ def verify_with_cheki(
                 if isinstance(body.get(key), str)
             },
             reasons=[str(body.get("error") or "Cheki could not confirm this receipt.")],
+            response_status=response.status_code,
         )
     if response.status_code == 404:
         raise ChekiError(
@@ -213,4 +216,5 @@ def verify_with_cheki(
         amount=amount,
         details=details,
         reasons=reasons,
+        response_status=response.status_code,
     )

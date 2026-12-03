@@ -77,9 +77,17 @@ screen reports that the service is unavailable.
 
 ### Administrator API provider management
 
-Administrators can open **Admin Panel → API Providers** to register, edit,
-activate/deactivate, test, and remove external providers. Credentials are
-encrypted in the backend database and are never returned to the client. Configure
+Administrators can use the dedicated **API Providers** button in the top-right
+app bar to register, edit, activate/deactivate, test, and remove external
+providers. The same screen includes **Bank API Provider Management**, with a
+separate provider assignment and enable switch for CBE, Awash, Dashen, BOA,
+Wegagen, Hibret, Nib, and Zemen. Each is initially assigned to
+**Cheki (Temporary Provider)** through the existing Cheki verification
+integration. When an official bank API is available, register its API settings
+and assign it to that bank without changing other banks.
+
+Credentials are encrypted in the backend database and are never returned to
+the client. Configure
 `PROVIDER_ENCRYPTION_KEY` on the backend with a Fernet key and keep it backed up;
 changing or losing this key makes saved provider credentials unreadable. Generate
 one with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
@@ -90,3 +98,18 @@ an HTTP 200 alone never verifies a receipt. The connection test confirms endpoin
 reachability and authentication only. A provider must also be activated by an
 administrator before it appears in the receipt verification form. Verification
 history is available in the provider page and is retained if a provider is deleted.
+
+The backend creates the provider-assignment table and adds the required columns
+on startup. For a manual SQLite schema migration, apply
+`backend/migrations/001_bank_provider_configuration.sql` once to the existing
+database before starting the updated backend. The migration registers Cheki and
+the eight bank defaults and creates a per-bank configuration audit history.
+PostgreSQL deployments receive the same schema updates through the backend's
+SQLAlchemy initialization; do not run the SQLite-specific SQL file against
+PostgreSQL.
+
+Cheki is temporary, not an official bank API. A decoded or parsed receipt, an
+HTTP success, a timeout, or any unavailable/invalid response is never treated as
+a confirmed payment. Only Cheki's explicit verification response can produce a
+verified result; all outcomes and provider/bank details are saved to transaction
+history.
