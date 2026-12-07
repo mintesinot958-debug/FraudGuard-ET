@@ -23,6 +23,7 @@ class _VerifyScreenState extends State<VerifyScreen> {
   final tx = TextEditingController(), amt = TextEditingController();
   final accountNumber = TextEditingController();
   final phoneNumber = TextEditingController();
+  final expectedRecipient = TextEditingController();
   final qrData = TextEditingController();
   bool busy = false;
   XFile? evidence;
@@ -100,6 +101,7 @@ class _VerifyScreenState extends State<VerifyScreen> {
     amt.dispose();
     accountNumber.dispose();
     phoneNumber.dispose();
+    expectedRecipient.dispose();
     qrData.dispose();
     super.dispose();
   }
@@ -259,6 +261,9 @@ class _VerifyScreenState extends State<VerifyScreen> {
         accountNumber:
             (bank == 'boa' || bank == 'cbe') ? accountNumber.text.trim() : null,
         phoneNumber: bank == 'cbebirr' ? phoneNumber.text.trim() : null,
+        expectedRecipient: expectedRecipient.text.trim().isEmpty
+            ? null
+            : expectedRecipient.text.trim(),
         qrData: qrData.text.trim(),
         evidenceUrl: evidenceUrl,
       );
@@ -331,6 +336,58 @@ class _VerifyScreenState extends State<VerifyScreen> {
       if (value != null && value.toString().isNotEmpty) {
         reasons.add('${L.t(field.$2)}: $value');
       }
+    }
+    final source = verificationDetails['source'];
+    if (source is Map<String, dynamic> && source['provider'] != null) {
+      reasons.add(
+        '${L.t('verification_source_label')}: ${source['provider']}',
+      );
+    }
+    final checkedAt = verificationDetails['checked_at'];
+    if (checkedAt is String && checkedAt.isNotEmpty) {
+      reasons.add('${L.t('verification_checked_label')}: $checkedAt');
+    }
+    final confidence = verificationDetails['confidence'];
+    if (confidence is Map<String, dynamic>) {
+      final level = confidence['level']?.toString();
+      final score = confidence['score'];
+      if (level != null) {
+        reasons.add(
+          '${L.t('evidence_confidence_label')}: $level${score is num ? ' ($score/100)' : ''}',
+        );
+      }
+    }
+    final recipientVerification = verificationDetails['recipient_verification'];
+    if (recipientVerification is Map<String, dynamic>) {
+      reasons.add(
+        'Recipient check: ${recipientVerification['status']}'
+        '${recipientVerification['actual_recipient'] == null ? '' : ' • ${recipientVerification['actual_recipient']}'}',
+      );
+    }
+    final manipulationAnalysis =
+        verificationDetails['receipt_manipulation_analysis'];
+    if (manipulationAnalysis is Map<String, dynamic>) {
+      final analysisStatus = manipulationAnalysis['status'];
+      reasons.add(
+        '${L.t('receipt_manipulation_analysis')}: '
+        '${L.t(switch (analysisStatus) {
+          'review_recommended' => 'receipt_analysis_review',
+          'no_obvious_signals' => 'receipt_analysis_no_signals',
+          _ => 'receipt_analysis_unavailable',
+        })}',
+      );
+      final signals = manipulationAnalysis['signals'];
+      if (signals is List) {
+        for (final signal in signals) {
+          final signalKey = switch (signal) {
+            'editing_software_metadata' => 'receipt_analysis_editor_metadata',
+            'data_after_image_end' => 'receipt_analysis_trailing_data',
+            _ => null,
+          };
+          if (signalKey != null) reasons.add(L.t(signalKey));
+        }
+      }
+      reasons.add(L.t('receipt_analysis_caveat'));
     }
 
     return SingleChildScrollView(
@@ -520,6 +577,15 @@ class _VerifyScreenState extends State<VerifyScreen> {
                       labelText: L.t('partial_account_number'),
                       prefixIcon: Icon(Icons.numbers))),
           ],
+          const SizedBox(height: 16),
+          TextField(
+            controller: expectedRecipient,
+            decoration: InputDecoration(
+              labelText: L.t('expected_recipient'),
+              helperText: L.t('recipient_verification_note'),
+              prefixIcon: const Icon(Icons.person_search_outlined),
+            ),
+          ),
           const SizedBox(height: 24),
           FilledButton.icon(
               onPressed: busy ? null : _check,

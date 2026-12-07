@@ -118,9 +118,21 @@ class FraudEngine {
 
   // ---------- Receipt OCR parsing ----------
   static ParsedReceipt parseReceipt(String text) {
-    final up = text.toUpperCase();
+    final normalized = _normalizeDigits(text)
+        .replaceAll('\u066c', ',')
+        .replaceAll('\u066b', '.');
+    final up = normalized.toUpperCase();
     String? id;
+    final labeledId = RegExp(
+      r'(?:TRANSACTION(?:\s+ID|\s+REFERENCE)?|REFERENCE(?:\s+NUMBER)?|'
+      r'ማጣቀሻ(?:\s*ቁጥር)?|ግብይት\s*መለያ)\s*[:#-]?\s*([A-Z0-9-]{8,24})',
+      caseSensitive: false,
+    ).firstMatch(up);
+    if (labeledId != null) {
+      id = labeledId.group(1)!.replaceAll('-', '');
+    }
     for (final m in RegExp(r'\b[A-Z0-9]{10,12}\b').allMatches(up)) {
+      if (id != null) break;
       final s = m.group(0)!;
       if (RegExp(r'[A-Z]').hasMatch(s) && RegExp(r'\d').hasMatch(s)) {
         id = s;
@@ -128,15 +140,41 @@ class FraudEngine {
       }
     }
     double? amt;
-    final am = RegExp(
-            r'(?:ETB|BIRR|ብር)\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:ETB|BIRR|ብር)')
-        .firstMatch(up);
-    if (am != null) {
-      amt = double.tryParse((am.group(1) ?? am.group(2))!.replaceAll(',', ''));
+    final amountPattern = r'([0-9][0-9,]*(?:\.[0-9]+)?)';
+    final currency = RegExp(
+      '(?:ETB|BIRR|ብር)\\s*$amountPattern|$amountPattern\\s*(?:ETB|BIRR|ብር)',
+      caseSensitive: false,
+    ).firstMatch(up);
+    final labeledAmount = currency == null
+        ? RegExp(
+            '(?:AMOUNT|TOTAL|ጠቅላላ\\s*መጠን|መጠን|የተላከው\\s*ገንዘብ)\\s*[:#-]?\\s*$amountPattern',
+            caseSensitive: false,
+          ).firstMatch(up)
+        : null;
+    final amountMatch = currency ?? labeledAmount;
+    if (amountMatch != null) {
+      final rawAmount = currency != null
+          ? (currency.group(1) ?? currency.group(2))!
+          : labeledAmount!.group(1)!;
+      amt = double.tryParse(rawAmount.replaceAll(',', ''));
     }
+    final phoneText = _normalizeDigits(text);
     final phones =
-        RegExp(r'(?:\+251|0)[79]\d{8}').allMatches(text).map((m) => m.group(0)!).toList();
+        RegExp(r'(?:\+251|0)[79]\d{8}').allMatches(phoneText).map((m) => m.group(0)!).toList();
     return ParsedReceipt(id, amt, phones);
+  }
+
+  static String _normalizeDigits(String text) {
+    final output = StringBuffer();
+    for (final rune in text.runes) {
+      final digit = switch (rune) {
+        >= 0x0660 && <= 0x0669 => rune - 0x0660,
+        >= 0x06F0 && <= 0x06F9 => rune - 0x06F0,
+        _ => null,
+      };
+      output.write(digit == null ? String.fromCharCode(rune) : digit);
+    }
+    return output.toString();
   }
 
   // ---------- Module 1: receipt verification ----------

@@ -128,7 +128,10 @@ class BackendApi {
       double? amount,
       String? accountNumber,
       String? phoneNumber,
+      String? expectedRecipient,
       String? qrData,
+      String? expectedDestination,
+      String? merchantSlug,
       String? evidenceUrl}) async {
     return await _request('POST', '/transactions/verify', body: {
       'bank': bank,
@@ -136,7 +139,11 @@ class BackendApi {
       if (amount != null) 'amount': amount,
       if (accountNumber != null) 'account_number': accountNumber,
       if (phoneNumber != null) 'phone_number': phoneNumber,
+      if (expectedRecipient != null) 'expected_recipient': expectedRecipient,
       if (qrData != null) 'qr_data': qrData,
+      if (expectedDestination != null)
+        'expected_destination': expectedDestination,
+      if (merchantSlug != null) 'merchant_slug': merchantSlug,
       if (evidenceUrl != null) 'evidence_url': evidenceUrl,
     }) as Map<String, dynamic>;
   }
@@ -179,8 +186,168 @@ class BackendApi {
     return data.cast<Map<String, dynamic>>();
   }
 
+  Future<List<Map<String, dynamic>>> notifications(
+      {bool unreadOnly = false}) async {
+    final path =
+        unreadOnly ? '/notifications?unread_only=true' : '/notifications';
+    final data = await _request('GET', path) as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> markNotificationRead(int id) async {
+    return await _request('PATCH', '/notifications/$id/read')
+        as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> fraudModelMonitoring(
+      {int windowDays = 7}) async {
+    return await _request(
+      'GET',
+      '/admin/fraud-model/monitoring?window_days=$windowDays',
+    ) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> fraudModelEvaluation(
+      {int windowDays = 365}) async {
+    return await _request(
+      'GET',
+      '/admin/fraud-model/evaluation?window_days=$windowDays',
+    ) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> dataRetentionPolicy() async {
+    return await _request('GET', '/admin/data-retention')
+        as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> privacySettings() async {
+    return await _request('GET', '/privacy/settings') as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> updatePrivacySettings({
+    required bool fraudModelTrainingConsent,
+  }) async {
+    return await _request('PUT', '/privacy/settings', body: {
+      'fraud_model_training_consent': fraudModelTrainingConsent,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> exportPersonalData() async {
+    return await _request('GET', '/privacy/data-export')
+        as Map<String, dynamic>;
+  }
+
+  Future<List<Map<String, dynamic>>> myDataRequests() async {
+    final data =
+        await _request('GET', '/privacy/data-requests') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> requestAccountDeletion({String? reason}) async {
+    return await _request('POST', '/privacy/deletion-requests', body: {
+      if (reason != null && reason.isNotEmpty) 'reason': reason,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<void> cancelDataRequest(int id) async {
+    await _request('DELETE', '/privacy/data-requests/$id');
+  }
+
+  Future<List<Map<String, dynamic>>> adminDataRequests({String? status}) async {
+    final path = status == null
+        ? '/admin/privacy/data-requests'
+        : '/admin/privacy/data-requests?status=${Uri.encodeQueryComponent(status)}';
+    final data = await _request('GET', path) as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> reviewDataRequest({
+    required int id,
+    required String status,
+    String? reviewNote,
+  }) async {
+    return await _request('PATCH', '/admin/privacy/data-requests/$id', body: {
+      'status': status,
+      if (reviewNote != null) 'review_note': reviewNote,
+    }) as Map<String, dynamic>;
+  }
+
   Future<void> updateAlert(int id, String status) async {
     await _request('PATCH', '/admin/alerts/$id', body: {'status': status});
+  }
+
+  Future<Map<String, dynamic>> createIncidentEscalation({
+    required int transactionId,
+    required String team,
+    required String reason,
+  }) async {
+    return await _request(
+      'POST',
+      '/transactions/$transactionId/escalations',
+      body: {'team': team, 'reason': reason},
+    ) as Map<String, dynamic>;
+  }
+
+  Future<List<Map<String, dynamic>>> incidentEscalations(
+      {bool admin = false, String? status}) async {
+    final path = admin ? '/admin/escalations' : '/transactions/escalations';
+    final suffix = admin && status != null
+        ? '?status=${Uri.encodeQueryComponent(status)}'
+        : '';
+    final data = await _request('GET', '$path$suffix') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> updateIncidentEscalation({
+    required int id,
+    required String status,
+    int? assignedAdminId,
+    String? adminNote,
+  }) async {
+    return await _request('PATCH', '/admin/escalations/$id', body: {
+      'status': status,
+      if (assignedAdminId != null) 'assigned_admin_id': assignedAdminId,
+      if (adminNote != null) 'admin_note': adminNote,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> submitTransactionFeedback({
+    required int transactionId,
+    required String feedbackType,
+    String? comment,
+  }) async {
+    return await _request(
+      'POST',
+      '/transactions/$transactionId/feedback',
+      body: {
+        'feedback_type': feedbackType,
+        if (comment != null && comment.isNotEmpty) 'comment': comment,
+      },
+    ) as Map<String, dynamic>;
+  }
+
+  Future<List<Map<String, dynamic>>> transactionFeedback({
+    bool admin = false,
+    String? status,
+  }) async {
+    final path =
+        admin ? '/admin/transaction-feedback' : '/transactions/feedback';
+    final suffix = admin && status != null
+        ? '?status=${Uri.encodeQueryComponent(status)}'
+        : '';
+    final data = await _request('GET', '$path$suffix') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> reviewTransactionFeedback({
+    required int id,
+    required String status,
+    String? reviewNote,
+  }) async {
+    return await _request('PATCH', '/admin/transaction-feedback/$id', body: {
+      'status': status,
+      if (reviewNote != null) 'review_note': reviewNote,
+    }) as Map<String, dynamic>;
   }
 
   Future<List<Map<String, dynamic>>> communityReports(
@@ -229,6 +396,75 @@ class BackendApi {
 
   Future<void> deleteCommunityReport(int id) async {
     await _request('DELETE', '/admin/community/reports/$id');
+  }
+
+  Future<List<Map<String, dynamic>>> fraudIntelligence({String? status}) async {
+    final suffix = status == null ? '' : '?status=$status';
+    final data = await _request('GET', '/admin/fraud-intelligence$suffix')
+        as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> createFraudIntelligence({
+    required String indicatorType,
+    required String value,
+    String? provider,
+    String category = 'other',
+    String riskLevel = 'high',
+  }) async {
+    return await _request(
+      'POST',
+      '/admin/fraud-intelligence',
+      body: {
+        'indicator_type': indicatorType,
+        'value': value,
+        if (provider != null) 'provider': provider,
+        'category': category,
+        'risk_level': riskLevel,
+      },
+    ) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> updateFraudIntelligence(
+    int id,
+    String status,
+  ) async {
+    return await _request(
+      'PATCH',
+      '/admin/fraud-intelligence/$id',
+      body: {'status': status},
+    ) as Map<String, dynamic>;
+  }
+
+  Future<List<Map<String, dynamic>>> securityAuditLogs({String? action}) async {
+    final suffix =
+        action == null ? '' : '?action=${Uri.encodeQueryComponent(action)}';
+    final data = await _request('GET', '/admin/security-audit-logs$suffix')
+        as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<List<Map<String, dynamic>>> verifiedMerchants() async {
+    final data = await _request('GET', '/merchants/verified') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> createMerchantProfile({
+    required String merchantSlug,
+    required String merchantName,
+    String? provider,
+    required String verifiedDestination,
+  }) async {
+    return await _request(
+      'POST',
+      '/admin/merchants',
+      body: {
+        'merchant_slug': merchantSlug,
+        'merchant_name': merchantName,
+        if (provider != null) 'provider': provider,
+        'verified_destination': verifiedDestination,
+      },
+    ) as Map<String, dynamic>;
   }
 
   Future<Map<String, dynamic>> reconciliation() async {
@@ -581,6 +817,15 @@ class BackendApi {
 
   Future<void> deleteEducation(int id) async {
     await _request('DELETE', '/admin/education/$id');
+  }
+
+  Future<List<Map<String, dynamic>>> authSessions() async {
+    final data = await _request('GET', '/auth/sessions') as List<dynamic>;
+    return data.cast<Map<String, dynamic>>();
+  }
+
+  Future<void> revokeAuthSession(int sessionId) async {
+    await _request('DELETE', '/auth/sessions/$sessionId');
   }
 
   Future<String> aiChat(String message) async {

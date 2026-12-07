@@ -4,14 +4,16 @@ import hmac
 import json
 import secrets
 import time
+from datetime import datetime, timezone
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
+from sqlalchemy import select
 
 from .config import settings
 from .database import get_db
-from .models import User
+from .models import User, UserSession
 
 _bearer = HTTPBearer(auto_error=False)
 _ITERATIONS = 310_000
@@ -40,7 +42,7 @@ def _b64(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
 
 
-def create_access_token(user: User) -> str:
+def create_access_token(user: User, session_key: str | None = None) -> str:
     now = int(time.time())
     header = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
     payload = _b64(
@@ -50,6 +52,7 @@ def create_access_token(user: User) -> str:
                 "iat": now,
                 "exp": now + settings.jwt_expire_minutes * 60,
                 "ver": user.token_version,
+                "sid": session_key,
             },
             separators=(",", ":"),
         ).encode()
@@ -85,6 +88,7 @@ def get_current_user(
         )
         user_id = int(body["sub"])
         token_version = int(body.get("ver", 0))
+        session_key = body.get("sid")
         if int(body["exp"]) <= int(time.time()):
             raise unauthorized
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
@@ -93,6 +97,18 @@ def get_current_user(
     user = db.get(User, user_id)
     if user is None or user.token_version != token_version:
         raise unauthorized
+    if session_key:
+        session = db.scalar(
+            select(UserSession).where(
+                UserSession.session_key == session_key,
+                UserSession.user_id == user_id,
+                UserSession.revoked_at.is_(None),
+            )
+        )
+        if session is None:
+            raise unauthorized
+        session.last_used_at = datetime.now(timezone.utc)
+        db.commit()
     return user
 
 

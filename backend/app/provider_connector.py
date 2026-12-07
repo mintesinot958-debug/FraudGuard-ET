@@ -159,8 +159,8 @@ def _provider_auth(provider: APIProvider, credential: ProviderCredential | None)
     return headers
 
 
-def _request_body(provider: APIProvider, reference: str | None, amount: float | None, account_number: str | None, phone_number: str | None, qr_data: str | None) -> dict[str, object]:
-    standard = {"reference": reference, "amount": amount, "account_number": account_number, "phone_number": phone_number, "qr_data": qr_data}
+def _request_body(provider: APIProvider, reference: str | None, amount: float | None, account_number: str | None, phone_number: str | None, qr_data: str | None, recipient_name: str | None = None) -> dict[str, object]:
+    standard = {"reference": reference, "amount": amount, "account_number": account_number, "phone_number": phone_number, "qr_data": qr_data, "recipient_name": recipient_name}
     mapping = provider.request_mapping or {"reference": "reference", "amount": "amount"}
     output = {}
     for standard_name, api_name in mapping.items():
@@ -169,10 +169,10 @@ def _request_body(provider: APIProvider, reference: str | None, amount: float | 
     return output
 
 
-def _send(provider: APIProvider, credential: ProviderCredential | None, reference: str | None, amount: float | None, account_number: str | None, phone_number: str | None, qr_data: str | None) -> httpx.Response:
+def _send(provider: APIProvider, credential: ProviderCredential | None, reference: str | None, amount: float | None, account_number: str | None, phone_number: str | None, qr_data: str | None, recipient_name: str | None = None) -> httpx.Response:
     url = endpoint_url(provider)
     headers = _provider_auth(provider, credential)
-    body = _request_body(provider, reference, amount, account_number, phone_number, qr_data)
+    body = _request_body(provider, reference, amount, account_number, phone_number, qr_data, recipient_name)
     if provider.request_format == "JSON":
         headers["Content-Type"] = "application/json"
         content = json.dumps(body)
@@ -199,9 +199,9 @@ class ConnectorResult:
     message: str
 
 
-def verify_transaction(provider: APIProvider, credential: ProviderCredential | None, *, reference: str | None, amount: float | None = None, account_number: str | None = None, phone_number: str | None = None, qr_data: str | None = None) -> ConnectorResult:
+def verify_transaction(provider: APIProvider, credential: ProviderCredential | None, *, reference: str | None, amount: float | None = None, account_number: str | None = None, phone_number: str | None = None, qr_data: str | None = None, recipient_name: str | None = None) -> ConnectorResult:
     try:
-        response = _send(provider, credential, reference, amount, account_number, phone_number, qr_data)
+        response = _send(provider, credential, reference, amount, account_number, phone_number, qr_data, recipient_name)
     except httpx.TimeoutException:
         return ConnectorResult("connection_error", None, None, {}, "The provider API timed out.")
     except (httpx.HTTPError, OSError, ConnectionError, PermissionError, ValueError) as exc:
@@ -225,6 +225,10 @@ def verify_transaction(provider: APIProvider, credential: ProviderCredential | N
     normalized = str(raw_status).strip().casefold() if raw_status is not None else ""
     external_reference = _path_value(data, mapping.get("reference"))
     external_amount = _path_value(data, mapping.get("amount"))
+    external_recipient = _path_value(
+        data,
+        mapping.get("recipient_name") or mapping.get("receiver_name") or mapping.get("recipient"),
+    )
     message = _path_value(data, mapping.get("message"))
     parsed_amount = None
     if external_amount is not None:
@@ -235,6 +239,8 @@ def verify_transaction(provider: APIProvider, credential: ProviderCredential | N
     details: dict[str, object] = {"provider_status": str(raw_status)[:100] if raw_status is not None else None}
     if isinstance(external_reference, (str, int)):
         details["provider_reference"] = str(external_reference)[:200]
+    if isinstance(external_recipient, str):
+        details["recipient_name"] = external_recipient[:200]
     if message is not None:
         details["provider_message"] = str(message)[:300]
     if response.status_code >= 400:

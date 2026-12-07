@@ -65,6 +65,16 @@ void main() {
       expect(p.amount, 1500.0);
       expect(p.phones, ['0911234567']);
     });
+
+    test('extracts receipt fields with Amharic labels and Arabic digits', () {
+      final parsed = FraudEngine.parseReceipt(
+        'የማጣቀሻ ቁጥር: AB123456789 ጠቅላላ መጠን ١٬٥٠٠٫٥٠ ብር '
+        'ስልክ +251٩١١٢٣٤٥٦٧',
+      );
+      expect(parsed.txId, 'AB123456789');
+      expect(parsed.amount, 1500.50);
+      expect(parsed.phones, ['+251911234567']);
+    });
   });
 
   group('phone masking', () {

@@ -58,6 +58,219 @@ class _TransactionHistoryScreenState extends State<TransactionHistoryScreen> {
         _ => value.replaceAll('_', ' '),
       };
 
+  bool _canEscalate(Map<String, dynamic> item) {
+    final score = (item['risk_score'] as num?)?.toInt() ?? 0;
+    final status = item['verification_status']?.toString();
+    return score >= 60 ||
+        const {
+          'unverified',
+          'not_verified',
+          'unable_to_verify',
+          'connection_error',
+          'pending',
+        }.contains(status);
+  }
+
+  Future<void> _escalate(Map<String, dynamic> item) async {
+    final reasonController = TextEditingController();
+    var team = 'fraud_review';
+    var submitting = false;
+    String? error;
+    final submitted = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(L.t('escalation_title')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                initialValue: team,
+                decoration: InputDecoration(labelText: L.t('escalation_team')),
+                items: [
+                  DropdownMenuItem(
+                    value: 'fraud_review',
+                    child: Text(L.t('fraud_review_team')),
+                  ),
+                  DropdownMenuItem(
+                    value: 'provider_support',
+                    child: Text(L.t('provider_support_team')),
+                  ),
+                  DropdownMenuItem(
+                    value: 'safety_support',
+                    child: Text(L.t('safety_support_team')),
+                  ),
+                ],
+                onChanged: submitting
+                    ? null
+                    : (value) {
+                        if (value != null) {
+                          setDialogState(() => team = value);
+                        }
+                      },
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: reasonController,
+                minLines: 3,
+                maxLines: 5,
+                maxLength: 1000,
+                decoration: InputDecoration(
+                  labelText: L.t('escalation_reason'),
+                  errorText: error,
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed:
+                  submitting ? null : () => Navigator.pop(dialogContext, false),
+              child: Text(L.t('cancel')),
+            ),
+            FilledButton(
+              onPressed: submitting
+                  ? null
+                  : () async {
+                      if (reasonController.text.trim().length < 10) {
+                        setDialogState(() {
+                          error = L.t('escalation_reason');
+                        });
+                        return;
+                      }
+                      setDialogState(() {
+                        submitting = true;
+                        error = null;
+                      });
+                      try {
+                        await BackendApi.instance.createIncidentEscalation(
+                          transactionId: (item['id'] as num).toInt(),
+                          team: team,
+                          reason: reasonController.text.trim(),
+                        );
+                        if (dialogContext.mounted) {
+                          Navigator.pop(dialogContext, true);
+                        }
+                      } on ApiException catch (exception) {
+                        if (dialogContext.mounted) {
+                          setDialogState(() {
+                            submitting = false;
+                            error = exception.message;
+                          });
+                        }
+                      } catch (_) {
+                        if (dialogContext.mounted) {
+                          setDialogState(() {
+                            submitting = false;
+                            error = L.t('unexpected_error_retry');
+                          });
+                        }
+                      }
+                    },
+              child: submitting
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text(L.t('submit_escalation')),
+            ),
+          ],
+        ),
+      ),
+    );
+    reasonController.dispose();
+    if (submitted == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(L.t('escalation_submitted'))),
+      );
+    }
+  }
+
+  Future<void> _giveFeedback(Map<String, dynamic> item) async {
+    final commentController = TextEditingController();
+    var feedbackType = 'false_positive';
+    final feedback = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(L.t('detection_feedback')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                initialValue: feedbackType,
+                decoration: InputDecoration(labelText: L.t('feedback_type')),
+                items: [
+                  DropdownMenuItem(
+                    value: 'false_positive',
+                    child: Text(L.t('feedback_false_positive')),
+                  ),
+                  DropdownMenuItem(
+                    value: 'missed_fraud',
+                    child: Text(L.t('feedback_missed_fraud')),
+                  ),
+                  DropdownMenuItem(
+                    value: 'correct_result',
+                    child: Text(L.t('feedback_correct')),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) {
+                    setDialogState(() => feedbackType = value);
+                  }
+                },
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: commentController,
+                minLines: 2,
+                maxLines: 4,
+                maxLength: 500,
+                decoration: InputDecoration(
+                  labelText: L.t('feedback_comment'),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(L.t('cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, {
+                'feedback_type': feedbackType,
+                'comment': commentController.text.trim(),
+              }),
+              child: Text(L.t('send_feedback')),
+            ),
+          ],
+        ),
+      ),
+    );
+    commentController.dispose();
+    if (feedback == null) return;
+    try {
+      await BackendApi.instance.submitTransactionFeedback(
+        transactionId: (item['id'] as num).toInt(),
+        feedbackType: feedback['feedback_type']!,
+        comment: feedback['comment'],
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(L.t('feedback_sent'))),
+        );
+      }
+    } on ApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+      }
+    }
+  }
+
   Future<void> _showDetails(Map<String, dynamic> item) async {
     final score = (item['risk_score'] as num).toInt();
     final reasons =
@@ -134,6 +347,26 @@ class _TransactionHistoryScreenState extends State<TransactionHistoryScreen> {
                       ],
                     ),
                   ),
+              if (_canEscalate(item)) ...[
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () => _escalate(item),
+                    icon: const Icon(Icons.support_agent),
+                    label: Text(L.t('escalate_case')),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () => _giveFeedback(item),
+                  icon: const Icon(Icons.feedback_outlined),
+                  label: Text(L.t('detection_feedback')),
+                ),
+              ),
             ],
           ),
         ),

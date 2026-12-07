@@ -28,6 +28,55 @@ class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class UserPrivacySettingsResponse(BaseModel):
+    fraud_model_training_consent: bool
+    updated_at: datetime | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class UserPrivacySettingsUpdate(BaseModel):
+    fraud_model_training_consent: bool
+
+
+class UserDataDeletionRequestCreate(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def strip_deletion_reason(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
+class UserDataRequestResponse(BaseModel):
+    id: int
+    user_id: int | None
+    requested_by_email: str | None
+    request_type: str
+    status: str
+    reason: str | None
+    review_note: str | None
+    reviewed_by: int | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdminUserDataRequestUpdate(BaseModel):
+    status: Literal["in_review", "completed", "rejected"]
+    review_note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("review_note", mode="before")
+    @classmethod
+    def strip_data_request_note(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
 class AuthResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
@@ -40,7 +89,10 @@ class ReceiptSubmission(BaseModel):
     amount: float | None = None
     account_number: str | None = Field(default=None, max_length=64)
     phone_number: str | None = Field(default=None, max_length=32)
+    expected_recipient: str | None = Field(default=None, max_length=200)
     qr_data: str | None = Field(default=None, max_length=8192)
+    expected_destination: str | None = Field(default=None, max_length=500)
+    merchant_slug: str | None = Field(default=None, max_length=80)
     evidence_url: str | None = Field(default=None, max_length=500)
 
 
@@ -218,6 +270,41 @@ class ProviderConnectionTest(BaseModel):
     message: str
 
 
+class ProviderHealthCheckResponse(BaseModel):
+    id: int
+    provider_id: int | None
+    provider_name: str
+    check_type: str
+    status: str
+    response_status: int | None
+    response_time_ms: int | None
+    detail: str | None
+    checked_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class EvidenceCustodyEventResponse(BaseModel):
+    id: int
+    evidence_id: int
+    actor_id: int | None
+    action: str
+    content_sha256: str
+    previous_event_hash: str
+    event_hash: str
+    metadata_json: dict[str, object] | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class EvidenceCustodyResponse(BaseModel):
+    evidence_id: int
+    content_sha256: str
+    chain_valid: bool
+    events: list[EvidenceCustodyEventResponse]
+
+
 class ProviderVerificationHistoryResponse(BaseModel):
     id: int
     provider_id: int | None
@@ -252,8 +339,143 @@ class TransactionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class FraudModelWindowMetrics(BaseModel):
+    sample_count: int
+    mean_model_score: float | None
+    mean_risk_score: float | None
+    high_risk_count: int
+    high_risk_rate: float | None
+
+
+class FraudModelReviewedPerformance(BaseModel):
+    sample_count: int
+    accuracy: float | None
+    precision: float | None
+    recall: float | None
+    f1_score: float | None
+    true_positives: int
+    false_positives: int
+    true_negatives: int
+    false_negatives: int
+
+
+class FraudModelMonitoringResponse(BaseModel):
+    generated_at: datetime
+    window_days: int
+    current: FraudModelWindowMetrics
+    previous: FraudModelWindowMetrics
+    mean_model_score_change: float | None
+    high_risk_rate_change: float | None
+    prediction_drift_evaluated: bool
+    prediction_drift_detected: bool | None
+    reviewed_performance: FraudModelReviewedPerformance
+    performance_alert_evaluated: bool
+    possible_performance_degradation: bool | None
+
+
+class FraudModelEvaluationResponse(BaseModel):
+    generated_at: datetime
+    window_days: int
+    evaluation_status: Literal["insufficient_data", "preliminary"]
+    prediction_threshold: int
+    data_source: str
+    independent_test_set: bool
+    performance: FraudModelReviewedPerformance
+    limitations: list[str]
+
+
+class DataRetentionPolicyResponse(BaseModel):
+    evidence_retention_days: int
+    transaction_retention_days: int
+    security_audit_retention_days: int
+    cleanup_interval_hours: int
+
+
+class UserNotificationResponse(BaseModel):
+    id: int
+    transaction_id: int
+    kind: str
+    title: str
+    message: str
+    read_at: datetime | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class ReviewUpdate(BaseModel):
     status: Literal["Open", "Investigating", "Confirmed Fraud", "False Positive"]
+
+
+class IncidentEscalationCreate(BaseModel):
+    team: Literal["fraud_review", "provider_support", "safety_support"]
+    reason: str = Field(min_length=10, max_length=1000)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def strip_escalation_reason(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class IncidentEscalationUpdate(BaseModel):
+    status: Literal["open", "assigned", "investigating", "resolved", "rejected"]
+    assigned_admin_id: int | None = None
+    admin_note: str | None = Field(default=None, max_length=1000)
+
+
+class IncidentEscalationResponse(BaseModel):
+    id: int
+    transaction_id: int
+    reporter_id: int
+    team: str
+    reason: str
+    priority: str
+    status: str
+    assigned_admin_id: int | None
+    admin_note: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class TransactionFeedbackCreate(BaseModel):
+    feedback_type: Literal["false_positive", "missed_fraud", "correct_result"]
+    comment: str | None = Field(default=None, max_length=500)
+
+    @field_validator("comment", mode="before")
+    @classmethod
+    def strip_feedback_comment(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
+class TransactionFeedbackReview(BaseModel):
+    status: Literal["accepted", "rejected", "needs_info"]
+    review_note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("review_note", mode="before")
+    @classmethod
+    def strip_review_note(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
+class TransactionFeedbackResponse(BaseModel):
+    id: int
+    transaction_id: int
+    user_id: int
+    feedback_type: str
+    comment: str | None
+    status: str
+    reviewed_by: int | None
+    review_note: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class CommunityReportSubmission(BaseModel):
@@ -278,6 +500,174 @@ class CommunityReportSubmission(BaseModel):
 
 class CommunityReportStatusUpdate(BaseModel):
     status: Literal["published", "rejected"]
+
+
+class MerchantVerificationProfileCreate(BaseModel):
+    merchant_slug: str = Field(min_length=2, max_length=80, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    merchant_name: str = Field(min_length=2, max_length=200)
+    provider: str | None = Field(default=None, max_length=100)
+    verified_destination: str = Field(min_length=4, max_length=500)
+    active: bool = True
+
+
+class MerchantVerificationProfileUpdate(BaseModel):
+    merchant_name: str | None = Field(default=None, max_length=200)
+    provider: str | None = Field(default=None, max_length=100)
+    verified_destination: str | None = Field(default=None, max_length=500)
+    active: bool | None = None
+
+
+class MerchantVerificationProfileResponse(BaseModel):
+    id: int
+    merchant_slug: str
+    merchant_name: str
+    provider: str | None
+    verified_destination: str
+    active: bool
+    verified_by: int
+    verified_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FraudIntelligenceIndicatorCreate(BaseModel):
+    indicator_type: Literal["url", "phone", "account", "reference", "message", "merchant"]
+    value: str = Field(min_length=1, max_length=500)
+    provider: str | None = Field(default=None, max_length=100)
+    category: Literal["phishing", "fake_receipt", "impersonation", "other"] = "other"
+    risk_level: Literal["low", "medium", "high"] = "high"
+    expires_at: datetime | None = None
+
+    @field_validator("value", "provider", mode="before")
+    @classmethod
+    def strip_indicator_fields(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
+class FraudIntelligenceIndicatorUpdate(BaseModel):
+    status: Literal["active", "expired", "retired"]
+    expires_at: datetime | None = None
+
+
+class UserSessionResponse(BaseModel):
+    id: int
+    device_name: str | None
+    ip_address: str | None
+    user_agent: str | None
+    created_at: datetime
+    last_used_at: datetime
+    revoked_at: datetime | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class SecurityAuditLogResponse(BaseModel):
+    id: int
+    actor_id: int | None
+    actor_email: str | None
+    action: str
+    resource_type: str | None
+    resource_id: str | None
+    success: bool
+    ip_address: str | None
+    user_agent: str | None
+    metadata_json: dict[str, object] | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FraudIntelligenceIndicatorResponse(BaseModel):
+    id: int
+    indicator_type: str
+    value: str
+    provider: str | None
+    category: str
+    risk_level: str
+    status: str
+    source_report_id: int | None
+    reviewed_by: int
+    reviewed_at: datetime
+    expires_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FraudIntelligencePartnerCreate(BaseModel):
+    name: str = Field(min_length=3, max_length=100)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_partner_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class FraudIntelligencePartnerUpdate(BaseModel):
+    active: bool
+
+
+class FraudIntelligencePartnerResponse(BaseModel):
+    id: int
+    name: str
+    active: bool
+    created_by: int
+    created_at: datetime
+    last_used_at: datetime | None
+    api_key: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FederatedFraudIndicator(BaseModel):
+    source_indicator_id: str = Field(min_length=1, max_length=150)
+    indicator_type: Literal["url", "phone", "account", "reference", "message", "merchant"]
+    value: str = Field(min_length=1, max_length=500)
+    provider: str | None = Field(default=None, max_length=100)
+    category: Literal["phishing", "fake_receipt", "impersonation", "other"]
+    risk_level: Literal["low", "medium", "high"]
+    status: Literal["active", "expired", "retired"]
+    expires_at: datetime | None = None
+    updated_at: datetime
+
+    @field_validator("source_indicator_id", "value", "provider", mode="before")
+    @classmethod
+    def strip_federated_indicator_fields(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+
+class FederatedFraudIndicatorBatch(BaseModel):
+    indicators: list[FederatedFraudIndicator] = Field(min_length=1, max_length=200)
+
+
+class FederatedFraudIndicatorImportResult(BaseModel):
+    received: int
+    created: int
+    updated: int
+
+
+class SharedFraudIntelligenceIndicatorResponse(BaseModel):
+    id: int
+    partner_id: int
+    source_indicator_id: str
+    indicator_type: str
+    value: str
+    provider: str | None
+    category: str
+    risk_level: str
+    status: str
+    expires_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class CommunityReportResponse(BaseModel):

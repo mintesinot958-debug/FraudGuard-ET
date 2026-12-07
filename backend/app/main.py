@@ -1,11 +1,16 @@
 import hashlib
 import hmac
+import base64
+import asyncio
+import json
 import logging
 import os
 import secrets
 import smtplib
 import shutil
 import re
+import time
+from contextlib import asynccontextmanager
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -21,11 +26,15 @@ from fastapi import (
     UploadFile,
     File,
     Form,
+    Header,
     Query,
+    Request,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import delete, func, inspect, select, text, update
+from fastapi.responses import Response
+from sqlalchemy import case, delete, func, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -33,9 +42,23 @@ from pydantic import BaseModel
 from .cheki import ChekiError, ChekiResult, get_banks, get_health, verify_with_cheki
 from .config import settings
 from .database import Base, SessionLocal, engine, get_db
-from .fraud import RiskAssessment, fraud_scorer
-from .rule_engine import classify as classify_rules, payment_rules, receipt_rules, sms_rules
+from .fraud import (
+    RiskAssessment,
+    assess_comprehensive,
+    feedback_features,
+    fraud_scorer,
+)
+from .receipt_analysis import analyze_receipt_image
+from .rule_engine import (
+    classify as classify_rules,
+    payment_rules,
+    qr_destination_rules,
+    recipient_rules,
+    receipt_rules,
+    sms_rules,
+)
 from .provider_connector import (
+    decrypt_secret,
     encrypt_secret,
     test_connection as test_provider_connection,
     validate_provider_urls,
@@ -43,6 +66,20 @@ from .provider_connector import (
 )
 from .models import (
     CommunityReport,
+    FraudFeedbackTrainingSample,
+    FraudIntelligenceIndicator,
+    FraudIntelligencePartner,
+    UserDataRequest,
+    IncidentEscalation,
+    TransactionFeedback,
+    SecurityAuditLog,
+    SharedFraudIntelligenceIndicator,
+    UserNotification,
+    UserPrivacySettings,
+    EvidenceRecord,
+    EvidenceCustodyEvent,
+    MerchantVerificationProfile,
+    UserSession,
     ExpectedPayment,
     Transaction,
     User,
@@ -52,6 +89,7 @@ from .models import (
     BankProviderConfig,
     BankProviderConfigurationHistory,
     ProviderCredential,
+    ProviderHealthCheck,
     APIVerificationHistory,
     BankBrand,
 )
@@ -60,6 +98,38 @@ from .schemas import (
     CommunityReportResponse,
     CommunityReportStatusUpdate,
     CommunityReportSubmission,
+    FraudIntelligenceIndicatorCreate,
+    FraudIntelligenceIndicatorResponse,
+    FraudIntelligenceIndicatorUpdate,
+    FraudIntelligencePartnerCreate,
+    FraudIntelligencePartnerResponse,
+    FraudIntelligencePartnerUpdate,
+    FederatedFraudIndicator,
+    FederatedFraudIndicatorBatch,
+    FederatedFraudIndicatorImportResult,
+    SharedFraudIntelligenceIndicatorResponse,
+    SecurityAuditLogResponse,
+    UserSessionResponse,
+    MerchantVerificationProfileCreate,
+    MerchantVerificationProfileResponse,
+    MerchantVerificationProfileUpdate,
+    IncidentEscalationCreate,
+    IncidentEscalationResponse,
+    IncidentEscalationUpdate,
+    TransactionFeedbackCreate,
+    TransactionFeedbackResponse,
+    TransactionFeedbackReview,
+    UserNotificationResponse,
+    UserPrivacySettingsResponse,
+    UserPrivacySettingsUpdate,
+    UserDataDeletionRequestCreate,
+    UserDataRequestResponse,
+    AdminUserDataRequestUpdate,
+    FraudModelEvaluationResponse,
+    FraudModelMonitoringResponse,
+    FraudModelWindowMetrics,
+    FraudModelReviewedPerformance,
+    DataRetentionPolicyResponse,
     Credentials,
     ExpectedPaymentResult,
     ExpectedPaymentSubmission,
@@ -79,6 +149,9 @@ from .schemas import (
     APIProviderResponse,
     APIProviderAvailable,
     ProviderConnectionTest,
+    ProviderHealthCheckResponse,
+    EvidenceCustodyEventResponse,
+    EvidenceCustodyResponse,
     ProviderVerificationHistoryResponse,
     BankProviderConfigurationResponse,
     BankProviderConfigurationHistoryResponse,
@@ -107,6 +180,670 @@ os.makedirs(IMAGE_UPLOAD_DIR, exist_ok=True)
 os.makedirs(EVIDENCE_UPLOAD_DIR, exist_ok=True)
 os.makedirs(BANK_LOGO_UPLOAD_DIR, exist_ok=True)
 logger = logging.getLogger(__name__)
+DATA_RETENTION_POLICY_DAYS = {
+    "evidence": 365,
+    "transactions": 365,
+    "security_audit_logs": 30,
+}
+DATA_RETENTION_INTERVAL_SECONDS = 24 * 60 * 60
+
+
+def _create_user_session(
+    db: Session,
+    user: User,
+    request: Request,
+) -> str:
+    key = secrets.token_urlsafe(32)
+    db.add(
+        UserSession(
+            user_id=user.id,
+            session_key=key,
+            device_name=request.headers.get("x-device-name")[:200]
+            if request.headers.get("x-device-name")
+            else None,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent")[:500]
+            if request.headers.get("user-agent")
+            else None,
+        )
+    )
+    db.commit()
+    return key
+
+
+def _audit(
+    db: Session,
+    action: str,
+    *,
+    actor: User | None = None,
+    resource_type: str | None = None,
+    resource_id: str | int | None = None,
+    success: bool = True,
+    request: Request | None = None,
+    metadata: dict[str, object] | None = None,
+) -> None:
+    db.add(
+        SecurityAuditLog(
+            actor_id=actor.id if actor else None,
+            actor_email=actor.email if actor else None,
+            action=action,
+            resource_type=resource_type,
+            resource_id=str(resource_id) if resource_id is not None else None,
+            success=success,
+            ip_address=request.client.host if request and request.client else None,
+            user_agent=request.headers.get("user-agent")[:500] if request and request.headers.get("user-agent") else None,
+            metadata_json=metadata,
+        )
+    )
+
+
+def require_fraud_intelligence_partner(
+    partner_key: str | None = Header(default=None, alias="X-FraudGuard-Partner-Key"),
+    db: Session = Depends(get_db),
+) -> FraudIntelligencePartner:
+    if not partner_key or len(partner_key) < 32:
+        raise HTTPException(status_code=401, detail="Invalid partner credentials.")
+    digest = hashlib.sha256(partner_key.encode("utf-8")).hexdigest()
+    partner = db.scalar(
+        select(FraudIntelligencePartner).where(
+            FraudIntelligencePartner.api_key_digest == digest,
+            FraudIntelligencePartner.active.is_(True),
+        )
+    )
+    if partner is None or not hmac.compare_digest(partner.api_key_digest, digest):
+        raise HTTPException(status_code=401, detail="Invalid partner credentials.")
+    partner.last_used_at = datetime.now(timezone.utc)
+    return partner
+
+
+def _refresh_feedback_model(db: Session) -> None:
+    sample_count, latest_update = db.execute(
+        select(
+            func.count(FraudFeedbackTrainingSample.id),
+            func.max(FraudFeedbackTrainingSample.updated_at),
+        )
+    ).one()
+    version = (
+        int(sample_count),
+        latest_update.isoformat() if latest_update else None,
+    )
+    if version == fraud_scorer.feedback_model_version:
+        return
+
+    samples = list(
+        db.scalars(
+            select(FraudFeedbackTrainingSample)
+            .order_by(FraudFeedbackTrainingSample.id.desc())
+            .limit(5000)
+        )
+    )
+    fraud_scorer.update_feedback_model(
+        [sample.features for sample in samples],
+        [sample.label for sample in samples],
+        version=version,
+    )
+
+
+def _apply_feedback_learning(
+    db: Session,
+    *,
+    score: int,
+    amount: float,
+    model_score: int,
+    kind: str,
+    verification_status: str,
+) -> tuple[int, int | None]:
+    _refresh_feedback_model(db)
+    probability = fraud_scorer.feedback_probability(
+        feedback_features(
+            amount=amount,
+            risk_score=score,
+            model_score=model_score,
+            kind=kind,
+            verification_status=verification_status,
+        )
+    )
+    if probability is None:
+        return score, None
+
+    learned_score = round(probability * 100)
+    adjustment = round(max(-10, min(10, (learned_score - score) * 0.2)))
+    return max(0, min(100, score + adjustment)), learned_score
+
+
+def _risk_level_and_action(score: int, kind: str) -> tuple[str, str]:
+    if kind == "transfer":
+        level = "low" if score < 30 else "medium" if score < 60 else "high"
+        action = (
+            "allow"
+            if score < 30
+            else "step_up"
+            if score < 60
+            else "hold"
+            if score < 80
+            else "block"
+        )
+        return level, action
+    level = "low" if score < 20 else "medium" if score < 50 else "high"
+    action = "allow" if score < 20 else "step_up" if score < 50 else "hold"
+    return level, action
+
+
+def _record_provider_health(
+    db: Session,
+    provider: APIProvider,
+    *,
+    check_type: str,
+    status: str,
+    response_status: int | None,
+    response_time_ms: int | None,
+    detail: str | None = None,
+) -> None:
+    db.add(
+        ProviderHealthCheck(
+            provider_id=provider.id,
+            provider_name=provider.name,
+            check_type=check_type,
+            status=status,
+            response_status=response_status,
+            response_time_ms=response_time_ms,
+            detail=detail[:500] if detail else None,
+        )
+    )
+
+
+def _run_provider_health_checks_once() -> None:
+    with SessionLocal() as db:
+        providers = list(db.scalars(
+            select(APIProvider).where(APIProvider.active.is_(True))
+        ))
+        for provider in providers:
+            started_at = time.perf_counter()
+            try:
+                if provider.built_in:
+                    get_health()
+                    status_value, response_status, message = (
+                        "reachable", 200, "Built-in provider health endpoint responded."
+                    )
+                else:
+                    status_value, response_status, message = test_provider_connection(
+                        provider, provider.credential
+                    )
+            except ChekiError as exc:
+                status_value, response_status, message = (
+                    "connection_error", exc.status_code, str(exc)
+                )
+            except Exception:
+                logger.exception("Unexpected provider health check failure for %s", provider.slug)
+                status_value, response_status, message = (
+                    "connection_error", None, "Unexpected provider health check failure."
+                )
+            provider.connection_status = (
+                "reachable_unverified" if status_value == "reachable" else status_value
+            )
+            provider.last_tested_at = datetime.now(timezone.utc)
+            _record_provider_health(
+                db,
+                provider,
+                check_type="scheduled",
+                status=status_value,
+                response_status=response_status,
+                response_time_ms=round((time.perf_counter() - started_at) * 1000),
+                detail=message,
+            )
+            db.execute(
+                update(BankProviderConfig)
+                .where(BankProviderConfig.provider_id == provider.id)
+                .values(connection_status=provider.connection_status)
+            )
+        db.commit()
+
+
+def _refresh_pending_transaction(
+    db: Session,
+    transaction: Transaction,
+    *,
+    poll_interval_seconds: int,
+) -> bool:
+    if transaction.verification_status != "pending" or not transaction.reference:
+        return False
+    details = transaction.verification_details or {}
+    provider_id = details.get("provider_id")
+    if not isinstance(provider_id, int) or isinstance(provider_id, bool):
+        return False
+    provider = db.get(APIProvider, provider_id)
+    if provider is None or not provider.active or provider.built_in:
+        return False
+
+    latest_check = db.scalar(
+        select(APIVerificationHistory.requested_at)
+        .where(
+            APIVerificationHistory.provider_id == provider.id,
+            APIVerificationHistory.transaction_reference == transaction.reference,
+            APIVerificationHistory.user_id == transaction.user_id,
+        )
+        .order_by(APIVerificationHistory.requested_at.desc())
+        .limit(1)
+    )
+    now = datetime.now(timezone.utc)
+    if latest_check is not None:
+        if latest_check.tzinfo is None:
+            latest_check = latest_check.replace(tzinfo=timezone.utc)
+        if (now - latest_check).total_seconds() < poll_interval_seconds:
+            return False
+
+    recipient_data = details.get("recipient_verification")
+    expected_recipient = (
+        recipient_data.get("expected_recipient")
+        if isinstance(recipient_data, dict)
+        else None
+    )
+    result = verify_provider_transaction(
+        provider,
+        provider.credential,
+        reference=transaction.reference,
+        amount=float(transaction.amount),
+        recipient_name=(
+            expected_recipient if isinstance(expected_recipient, str) else None
+        ),
+    )
+    db.add(
+        APIVerificationHistory(
+            provider_id=provider.id,
+            provider_name=provider.name,
+            bank_slug=(
+                details.get("bank") if isinstance(details.get("bank"), str) else None
+            ),
+            transaction_reference=transaction.reference,
+            status=result.status,
+            response_status=result.response_status,
+            error_details=(
+                result.message
+                if result.status in {"not_verified", "unable_to_verify", "connection_error"}
+                else None
+            ),
+            user_id=transaction.user_id,
+            requested_at=now,
+        )
+    )
+
+    notification_kind = {
+        "verified": "verification_verified",
+        "not_verified": "verification_not_verified",
+        "unable_to_verify": "verification_unable_to_verify",
+    }.get(result.status)
+    if notification_kind is not None:
+        transaction.verification_status = result.status
+        updated_details = dict(details)
+        updated_details["verification_status"] = result.status
+        updated_details["provider_status"] = result.details.get("provider_status")
+        updated_details["status_updated_at"] = now.isoformat()
+        transaction.verification_details = updated_details
+        transaction.reasons = list(transaction.reasons or []) + [result.message]
+        db.add(
+            UserNotification(
+                user_id=transaction.user_id,
+                transaction_id=transaction.id,
+                kind=notification_kind,
+                title="Verification result updated",
+                message=result.message,
+            )
+        )
+        _audit(
+            db,
+            "transaction.verification_status_updated",
+            resource_type="transaction",
+            resource_id=transaction.id,
+            metadata={"from": "pending", "to": result.status},
+        )
+
+    db.commit()
+    return notification_kind is not None
+
+
+def _run_pending_verification_checks_once() -> None:
+    poll_interval = int(
+        os.getenv("PENDING_VERIFICATION_POLL_INTERVAL_SECONDS", "300")
+    )
+    if poll_interval < 60:
+        raise ValueError(
+            "PENDING_VERIFICATION_POLL_INTERVAL_SECONDS must be at least 60."
+        )
+    with SessionLocal() as db:
+        pending = list(
+            db.scalars(
+                select(Transaction)
+                .where(
+                    Transaction.kind == "receipt",
+                    Transaction.verification_status == "pending",
+                )
+                .order_by(Transaction.created_at.asc())
+                .limit(25)
+            )
+        )
+        for transaction in pending:
+            try:
+                _refresh_pending_transaction(
+                    db,
+                    transaction,
+                    poll_interval_seconds=poll_interval,
+                )
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Pending verification status check failed for transaction %s",
+                    transaction.id,
+                )
+
+
+def _purge_expired_records(
+    db: Session,
+    *,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    current_time = now or datetime.now(timezone.utc)
+    evidence_cutoff = current_time - timedelta(
+        days=DATA_RETENTION_POLICY_DAYS["evidence"]
+    )
+    transaction_cutoff = current_time - timedelta(
+        days=DATA_RETENTION_POLICY_DAYS["transactions"]
+    )
+    audit_cutoff = current_time - timedelta(
+        days=DATA_RETENTION_POLICY_DAYS["security_audit_logs"]
+    )
+    counts = {
+        "evidence_files_deleted": 0,
+        "evidence_records_deleted": 0,
+        "evidence_file_delete_failures": 0,
+        "transactions_deleted": 0,
+        "feedback_records_deleted": 0,
+        "feedback_training_samples_deleted": 0,
+        "notifications_deleted": 0,
+        "escalations_deleted": 0,
+        "provider_verification_records_deleted": 0,
+        "expected_payments_deleted": 0,
+        "security_audit_logs_deleted": 0,
+    }
+
+    last_evidence_id = 0
+    while True:
+        expired_evidence = list(
+            db.scalars(
+                select(EvidenceRecord)
+                .where(
+                    EvidenceRecord.created_at < evidence_cutoff,
+                    EvidenceRecord.id > last_evidence_id,
+                )
+                .order_by(EvidenceRecord.id)
+                .limit(500)
+            )
+        )
+        if not expired_evidence:
+            break
+        last_evidence_id = expired_evidence[-1].id
+        removable_ids: list[int] = []
+        for record in expired_evidence:
+            if os.path.basename(record.filename) != record.filename:
+                logger.error(
+                    "Expired evidence has an invalid stored filename; retaining record %s",
+                    record.id,
+                )
+                counts["evidence_file_delete_failures"] += 1
+                continue
+            path = os.path.join(EVIDENCE_UPLOAD_DIR, record.filename)
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    logger.exception(
+                        "Could not delete expired evidence file for record %s",
+                        record.id,
+                    )
+                    counts["evidence_file_delete_failures"] += 1
+                    continue
+                counts["evidence_files_deleted"] += 1
+            removable_ids.append(record.id)
+        if removable_ids:
+            db.execute(
+                delete(EvidenceCustodyEvent).where(
+                    EvidenceCustodyEvent.evidence_id.in_(removable_ids)
+                )
+            )
+            result = db.execute(
+                delete(EvidenceRecord).where(EvidenceRecord.id.in_(removable_ids))
+            )
+            counts["evidence_records_deleted"] += max(result.rowcount or 0, 0)
+
+    expired_transaction_ids = select(Transaction.id).where(
+        Transaction.created_at < transaction_cutoff
+    )
+    counts["feedback_training_samples_deleted"] = max(
+        db.execute(
+            delete(FraudFeedbackTrainingSample).where(
+                FraudFeedbackTrainingSample.transaction_id.in_(
+                    expired_transaction_ids
+                )
+            )
+        ).rowcount
+        or 0,
+        0,
+    )
+    counts["feedback_records_deleted"] = max(
+        db.execute(
+            delete(TransactionFeedback).where(
+                TransactionFeedback.transaction_id.in_(expired_transaction_ids)
+            )
+        ).rowcount
+        or 0,
+        0,
+    )
+    counts["notifications_deleted"] = max(
+        db.execute(
+            delete(UserNotification).where(
+                UserNotification.transaction_id.in_(expired_transaction_ids)
+            )
+        ).rowcount
+        or 0,
+        0,
+    )
+    counts["escalations_deleted"] = max(
+        db.execute(
+            delete(IncidentEscalation).where(
+                IncidentEscalation.transaction_id.in_(expired_transaction_ids)
+            )
+        ).rowcount
+        or 0,
+        0,
+    )
+    counts["transactions_deleted"] = max(
+        db.execute(
+            delete(Transaction).where(Transaction.created_at < transaction_cutoff)
+        ).rowcount
+        or 0,
+        0,
+    )
+    counts["provider_verification_records_deleted"] = max(
+        db.execute(
+            delete(APIVerificationHistory).where(
+                APIVerificationHistory.requested_at < transaction_cutoff
+            )
+        ).rowcount
+        or 0,
+        0,
+    )
+    counts["expected_payments_deleted"] = max(
+        db.execute(
+            delete(ExpectedPayment).where(
+                ExpectedPayment.created_at < transaction_cutoff
+            )
+        ).rowcount
+        or 0,
+        0,
+    )
+    counts["security_audit_logs_deleted"] = max(
+        db.execute(
+            delete(SecurityAuditLog).where(
+                SecurityAuditLog.created_at < audit_cutoff
+            )
+        ).rowcount
+        or 0,
+        0,
+    )
+    return counts
+
+
+def _run_data_retention_once() -> dict[str, int]:
+    with SessionLocal() as db:
+        counts = _purge_expired_records(db)
+        db.commit()
+        return counts
+
+
+async def _provider_health_monitor() -> None:
+    interval = int(os.getenv("PROVIDER_HEALTH_INTERVAL_SECONDS", "300"))
+    if interval < 30:
+        raise ValueError("PROVIDER_HEALTH_INTERVAL_SECONDS must be at least 30.")
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(_run_provider_health_checks_once)
+        except Exception:
+            logger.exception("Scheduled provider health monitoring failed.")
+
+
+async def _pending_verification_monitor() -> None:
+    interval = int(os.getenv("PENDING_VERIFICATION_MONITOR_INTERVAL_SECONDS", "60"))
+    if interval < 30:
+        raise ValueError(
+            "PENDING_VERIFICATION_MONITOR_INTERVAL_SECONDS must be at least 30."
+        )
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(_run_pending_verification_checks_once)
+        except Exception:
+            logger.exception("Scheduled pending verification monitoring failed.")
+
+
+async def _data_retention_monitor() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(_run_data_retention_once)
+        except Exception:
+            logger.exception("Scheduled data retention cleanup failed.")
+        await asyncio.sleep(DATA_RETENTION_INTERVAL_SECONDS)
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    monitor = asyncio.create_task(_provider_health_monitor())
+    verification_monitor = asyncio.create_task(_pending_verification_monitor())
+    retention_monitor = asyncio.create_task(_data_retention_monitor())
+    try:
+        yield
+    finally:
+        monitor.cancel()
+        verification_monitor.cancel()
+        retention_monitor.cancel()
+        try:
+            await monitor
+        except asyncio.CancelledError:
+            pass
+        try:
+            await verification_monitor
+        except asyncio.CancelledError:
+            pass
+        try:
+            await retention_monitor
+        except asyncio.CancelledError:
+            pass
+
+
+def _utc_iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _evidence_event_hash(
+    *,
+    evidence_id: int,
+    actor_id: int | None,
+    action: str,
+    content_sha256: str,
+    previous_event_hash: str,
+    metadata_json: dict[str, object] | None,
+    created_at: datetime,
+) -> str:
+    payload = {
+        "evidence_id": evidence_id,
+        "actor_id": actor_id,
+        "action": action,
+        "content_sha256": content_sha256,
+        "previous_event_hash": previous_event_hash,
+        "metadata": metadata_json,
+        "created_at": _utc_iso(created_at),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _record_evidence_event(
+    db: Session,
+    record: EvidenceRecord,
+    *,
+    actor_id: int | None,
+    action: str,
+    metadata: dict[str, object] | None = None,
+) -> EvidenceCustodyEvent:
+    previous = db.scalar(
+        select(EvidenceCustodyEvent)
+        .where(EvidenceCustodyEvent.evidence_id == record.id)
+        .order_by(EvidenceCustodyEvent.id.desc())
+        .limit(1)
+    )
+    previous_hash = previous.event_hash if previous else "0" * 64
+    created_at = datetime.now(timezone.utc)
+    event = EvidenceCustodyEvent(
+        evidence_id=record.id,
+        actor_id=actor_id,
+        action=action,
+        content_sha256=record.sha256,
+        previous_event_hash=previous_hash,
+        event_hash="",
+        metadata_json=metadata,
+        created_at=created_at,
+    )
+    event.event_hash = _evidence_event_hash(
+        evidence_id=event.evidence_id,
+        actor_id=event.actor_id,
+        action=event.action,
+        content_sha256=event.content_sha256,
+        previous_event_hash=event.previous_event_hash,
+        metadata_json=event.metadata_json,
+        created_at=event.created_at,
+    )
+    db.add(event)
+    return event
+
+
+def _evidence_chain_is_valid(events: list[EvidenceCustodyEvent]) -> bool:
+    previous_hash = "0" * 64
+    for event in events:
+        expected_hash = _evidence_event_hash(
+            evidence_id=event.evidence_id,
+            actor_id=event.actor_id,
+            action=event.action,
+            content_sha256=event.content_sha256,
+            previous_event_hash=previous_hash,
+            metadata_json=event.metadata_json,
+            created_at=event.created_at,
+        )
+        if event.previous_event_hash != previous_hash or event.event_hash != expected_hash:
+            return False
+        previous_hash = event.event_hash
+    return True
+
 
 Base.metadata.create_all(bind=engine)
 user_columns = {column["name"] for column in inspect(engine).get_columns("users")}
@@ -264,7 +1001,11 @@ def _initialize_bank_brands() -> None:
 
 _initialize_bank_brands()
 
-app = FastAPI(title="FraudGuard ET AI API", version="1.0.0")
+app = FastAPI(
+    title="FraudGuard ET AI API",
+    version="1.0.0",
+    lifespan=_lifespan,
+)
 app.mount("/uploads", StaticFiles(directory=UPLOAD_ROOT), name="uploads")
 
 
@@ -419,6 +1160,11 @@ def complete_password_reset(
 
     user.password_hash = hash_password(body.new_password)
     user.token_version += 1
+    db.execute(
+        update(UserSession)
+        .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
     reset_token.used_at = now
     db.execute(
         update(PasswordResetToken)
@@ -429,6 +1175,8 @@ def complete_password_reset(
         )
         .values(used_at=now)
     )
+    db.commit()
+    _audit(db, "password_reset.completed", actor=user)
     db.commit()
     return {"message": "Password reset successful. Please sign in again."}
 
@@ -628,6 +1376,21 @@ async def add_education_post(
 @app.get("/health")
 def health() -> dict[str, str]: return {"status": "ok"}
 
+
+@app.get("/admin/security-audit-logs", response_model=list[SecurityAuditLogResponse])
+def admin_security_audit_logs(
+    action: str | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(SecurityAuditLog)
+    if action:
+        query = query.where(SecurityAuditLog.action == action.strip())
+    return list(db.scalars(
+        query.order_by(SecurityAuditLog.created_at.desc()).limit(500)
+    ))
+
+
 @app.get("/cheki/banks")
 def cheki_banks() -> dict[str, Any]:
     try:
@@ -636,21 +1399,30 @@ def cheki_banks() -> dict[str, Any]:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 @app.post("/auth/register", response_model=AuthResponse, status_code=201)
-def register(body: Credentials, db: Session = Depends(get_db)) -> AuthResponse:
+def register(body: Credentials, request: Request, db: Session = Depends(get_db)) -> AuthResponse:
     email = str(body.email).lower()
     user = User(email=email, password_hash=hash_password(body.password), role="admin" if email in settings.admin_emails else "user")
     db.add(user)
     try: db.commit()
     except Exception: db.rollback(); raise HTTPException(status_code=409, detail="Email taken.")
     db.refresh(user)
-    return AuthResponse(access_token=create_access_token(user), user=UserResponse.model_validate(user))
+    _audit(db, "auth.register", actor=user, request=request)
+    db.commit()
+    session_key = _create_user_session(db, user, request)
+    return AuthResponse(access_token=create_access_token(user, session_key), user=UserResponse.model_validate(user))
 
 @app.post("/auth/login", response_model=AuthResponse)
-def login(body: Credentials, db: Session = Depends(get_db)) -> AuthResponse:
+def login(body: Credentials, request: Request, db: Session = Depends(get_db)) -> AuthResponse:
     user = db.scalar(select(User).where(User.email == str(body.email).lower()))
     if user is None or not verify_password(body.password, user.password_hash):
+        _audit(db, "auth.login_failed", success=False, request=request,
+               metadata={"email": str(body.email).lower()})
+        db.commit()
         raise HTTPException(status_code=401, detail="Invalid credentials.")
-    return AuthResponse(access_token=create_access_token(user), user=UserResponse.model_validate(user))
+    _audit(db, "auth.login", actor=user, request=request)
+    db.commit()
+    session_key = _create_user_session(db, user, request)
+    return AuthResponse(access_token=create_access_token(user, session_key), user=UserResponse.model_validate(user))
 
 @app.get("/education", response_model=list[EducationResponse])
 def list_education(db: Session = Depends(get_db)):
@@ -783,15 +1555,396 @@ def admin_update_community_report(
     report_id: int,
     body: CommunityReportStatusUpdate,
     db: Session = Depends(get_db),
-    _: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
     report = db.get(CommunityReport, report_id)
     if report is None:
         raise HTTPException(status_code=404, detail="Community report not found.")
     report.status = body.status
+    if body.status == "published" and report.indicator:
+        indicator_type = (
+            "url" if re.match(r"^(https?://|www\.)", report.indicator, re.I)
+            else "phone" if re.search(r"(?:\+251|0)[79]\d{8}", report.indicator)
+            else "reference"
+        )
+        existing = db.scalar(
+            select(FraudIntelligenceIndicator).where(
+                FraudIntelligenceIndicator.indicator_type == indicator_type,
+                FraudIntelligenceIndicator.value == report.indicator,
+                FraudIntelligenceIndicator.status == "active",
+            )
+        )
+        if existing is None:
+            db.add(
+                FraudIntelligenceIndicator(
+                    indicator_type=indicator_type,
+                    value=report.indicator,
+                    provider=report.provider,
+                    category=report.category,
+                    risk_level="high",
+                    status="active",
+                    source_report_id=report.id,
+                    reviewed_by=admin.id,
+                )
+            )
+    _audit(
+        db,
+        "community_report.status_updated",
+        actor=admin,
+        resource_type="community_report",
+        resource_id=report.id,
+        metadata={"status": report.status},
+    )
     db.commit()
     db.refresh(report)
     return report
+
+
+@app.get(
+    "/admin/fraud-intelligence",
+    response_model=list[FraudIntelligenceIndicatorResponse],
+)
+def admin_list_fraud_intelligence(
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(FraudIntelligenceIndicator)
+    if status_filter:
+        if status_filter not in {"active", "expired", "retired"}:
+            raise HTTPException(status_code=422, detail="Invalid intelligence status.")
+        query = query.where(FraudIntelligenceIndicator.status == status_filter)
+    return list(db.scalars(
+        query.order_by(FraudIntelligenceIndicator.created_at.desc()).limit(500)
+    ))
+
+
+@app.post(
+    "/admin/fraud-intelligence",
+    response_model=FraudIntelligenceIndicatorResponse,
+    status_code=201,
+)
+def admin_create_fraud_intelligence(
+    body: FraudIntelligenceIndicatorCreate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    existing = db.scalar(
+        select(FraudIntelligenceIndicator).where(
+            FraudIntelligenceIndicator.indicator_type == body.indicator_type,
+            FraudIntelligenceIndicator.value == body.value,
+            FraudIntelligenceIndicator.status == "active",
+        )
+    )
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail="This active fraud indicator already exists.",
+        )
+    item = FraudIntelligenceIndicator(
+        indicator_type=body.indicator_type,
+        value=body.value,
+        provider=body.provider,
+        category=body.category,
+        risk_level=body.risk_level,
+        status="active",
+        expires_at=body.expires_at,
+        reviewed_by=admin.id,
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.patch(
+    "/admin/fraud-intelligence/{indicator_id}",
+    response_model=FraudIntelligenceIndicatorResponse,
+)
+def admin_update_fraud_intelligence(
+    indicator_id: int,
+    body: FraudIntelligenceIndicatorUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    item = db.get(FraudIntelligenceIndicator, indicator_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Fraud intelligence indicator not found.")
+    item.status = body.status
+    item.expires_at = body.expires_at
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.post(
+    "/admin/intelligence-partners",
+    response_model=FraudIntelligencePartnerResponse,
+    status_code=201,
+)
+def admin_create_intelligence_partner(
+    body: FraudIntelligencePartnerCreate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    partner_name = body.name.strip()
+    existing = db.scalar(
+        select(FraudIntelligencePartner).where(
+            FraudIntelligencePartner.name == partner_name
+        )
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Partner name already exists.")
+
+    api_key = secrets.token_urlsafe(32)
+    partner = FraudIntelligencePartner(
+        name=partner_name,
+        api_key_digest=hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
+        active=True,
+        created_by=admin.id,
+    )
+    db.add(partner)
+    db.flush()
+    _audit(
+        db,
+        "fraud_intelligence.partner_created",
+        actor=admin,
+        resource_type="fraud_intelligence_partner",
+        resource_id=partner.id,
+        metadata={"name": partner.name},
+    )
+    db.commit()
+    db.refresh(partner)
+    return FraudIntelligencePartnerResponse.model_validate(partner).model_copy(
+        update={"api_key": api_key}
+    )
+
+
+@app.get(
+    "/admin/intelligence-partners",
+    response_model=list[FraudIntelligencePartnerResponse],
+)
+def admin_list_intelligence_partners(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    return list(
+        db.scalars(
+            select(FraudIntelligencePartner)
+            .order_by(FraudIntelligencePartner.created_at.desc())
+            .limit(500)
+        )
+    )
+
+
+@app.patch(
+    "/admin/intelligence-partners/{partner_id}",
+    response_model=FraudIntelligencePartnerResponse,
+)
+def admin_update_intelligence_partner(
+    partner_id: int,
+    body: FraudIntelligencePartnerUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    partner = db.get(FraudIntelligencePartner, partner_id)
+    if partner is None:
+        raise HTTPException(status_code=404, detail="Intelligence partner not found.")
+    partner.active = body.active
+    _audit(
+        db,
+        "fraud_intelligence.partner_updated",
+        actor=admin,
+        resource_type="fraud_intelligence_partner",
+        resource_id=partner.id,
+        metadata={"active": partner.active},
+    )
+    db.commit()
+    db.refresh(partner)
+    return partner
+
+
+@app.post(
+    "/admin/intelligence-partners/{partner_id}/rotate-key",
+    response_model=FraudIntelligencePartnerResponse,
+)
+def admin_rotate_intelligence_partner_key(
+    partner_id: int,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    partner = db.get(FraudIntelligencePartner, partner_id)
+    if partner is None:
+        raise HTTPException(status_code=404, detail="Intelligence partner not found.")
+    api_key = secrets.token_urlsafe(32)
+    partner.api_key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    _audit(
+        db,
+        "fraud_intelligence.partner_key_rotated",
+        actor=admin,
+        resource_type="fraud_intelligence_partner",
+        resource_id=partner.id,
+    )
+    db.commit()
+    db.refresh(partner)
+    return FraudIntelligencePartnerResponse.model_validate(partner).model_copy(
+        update={"api_key": api_key}
+    )
+
+
+@app.get(
+    "/federation/fraud-intelligence",
+    response_model=list[FederatedFraudIndicator],
+)
+def export_fraud_intelligence(
+    request: Request,
+    updated_since: datetime | None = Query(default=None),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=5000),
+    db: Session = Depends(get_db),
+    partner: FraudIntelligencePartner = Depends(require_fraud_intelligence_partner),
+):
+    query = select(FraudIntelligenceIndicator).where(
+        FraudIntelligenceIndicator.status.in_(("active", "expired", "retired"))
+    )
+    if updated_since is not None:
+        query = query.where(FraudIntelligenceIndicator.updated_at >= updated_since)
+    items = list(
+        db.scalars(
+            query.order_by(
+                FraudIntelligenceIndicator.updated_at,
+                FraudIntelligenceIndicator.id,
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+    )
+    now = datetime.now(timezone.utc)
+    response_items = []
+    for item in items:
+        status = item.status
+        if item.expires_at is not None:
+            expires_at = item.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= now:
+                status = "expired"
+        response_items.append(
+            FederatedFraudIndicator(
+                source_indicator_id=str(item.id),
+                indicator_type=item.indicator_type,
+                value=item.value,
+                provider=item.provider,
+                category=item.category,
+                risk_level=item.risk_level,
+                status=status,
+                expires_at=item.expires_at,
+                updated_at=_utc_iso(item.updated_at),
+            )
+        )
+    _audit(
+        db,
+        "fraud_intelligence.exported",
+        resource_type="fraud_intelligence_partner",
+        resource_id=partner.id,
+        request=request,
+        metadata={"count": len(response_items)},
+    )
+    db.commit()
+    return response_items
+
+
+@app.post(
+    "/federation/fraud-intelligence",
+    response_model=FederatedFraudIndicatorImportResult,
+)
+def import_fraud_intelligence(
+    body: FederatedFraudIndicatorBatch,
+    request: Request,
+    db: Session = Depends(get_db),
+    partner: FraudIntelligencePartner = Depends(require_fraud_intelligence_partner),
+):
+    created = 0
+    updated = 0
+    now = datetime.now(timezone.utc)
+    for shared in body.indicators:
+        item = db.scalar(
+            select(SharedFraudIntelligenceIndicator).where(
+                SharedFraudIntelligenceIndicator.partner_id == partner.id,
+                SharedFraudIntelligenceIndicator.source_indicator_id
+                == shared.source_indicator_id,
+            )
+        )
+        status = shared.status
+        expires_at = shared.expires_at
+        if expires_at is not None:
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= now and status == "active":
+                status = "expired"
+        if item is None:
+            db.add(
+                SharedFraudIntelligenceIndicator(
+                    partner_id=partner.id,
+                    source_indicator_id=shared.source_indicator_id,
+                    indicator_type=shared.indicator_type,
+                    value=shared.value,
+                    provider=shared.provider,
+                    category=shared.category,
+                    risk_level=shared.risk_level,
+                    status=status,
+                    expires_at=shared.expires_at,
+                )
+            )
+            created += 1
+        else:
+            item.indicator_type = shared.indicator_type
+            item.value = shared.value
+            item.provider = shared.provider
+            item.category = shared.category
+            item.risk_level = shared.risk_level
+            item.status = status
+            item.expires_at = shared.expires_at
+            updated += 1
+    _audit(
+        db,
+        "fraud_intelligence.imported",
+        resource_type="fraud_intelligence_partner",
+        resource_id=partner.id,
+        request=request,
+        metadata={
+            "received": len(body.indicators),
+            "created": created,
+            "updated": updated,
+        },
+    )
+    db.commit()
+    return FederatedFraudIndicatorImportResult(
+        received=len(body.indicators),
+        created=created,
+        updated=updated,
+    )
+
+
+@app.get(
+    "/admin/shared-fraud-intelligence",
+    response_model=list[SharedFraudIntelligenceIndicatorResponse],
+)
+def admin_list_shared_fraud_intelligence(
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(SharedFraudIntelligenceIndicator)
+    if status_filter:
+        if status_filter not in {"active", "expired", "retired"}:
+            raise HTTPException(status_code=422, detail="Invalid intelligence status.")
+        query = query.where(SharedFraudIntelligenceIndicator.status == status_filter)
+    return list(
+        db.scalars(
+            query.order_by(SharedFraudIntelligenceIndicator.updated_at.desc()).limit(500)
+        )
+    )
 
 
 @app.delete("/admin/community/reports/{report_id}", status_code=204)
@@ -1001,6 +2154,114 @@ def admin_list_users(db: Session = Depends(get_db), _: User = Depends(require_ad
 @app.get("/auth/me", response_model=UserResponse)
 def auth_me(user: User = Depends(get_current_user)):
     return user
+
+
+@app.get("/auth/sessions", response_model=list[UserSessionResponse])
+def list_auth_sessions(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return list(db.scalars(
+        select(UserSession)
+        .where(UserSession.user_id == user.id)
+        .order_by(UserSession.created_at.desc())
+        .limit(50)
+    ))
+
+
+@app.delete("/auth/sessions/{session_id}", status_code=204)
+def revoke_auth_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    session = db.get(UserSession, session_id)
+    if session is None or session.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    session.revoked_at = datetime.now(timezone.utc)
+    _audit(db, "auth.session_revoked", actor=user,
+           resource_type="user_session", resource_id=session.id)
+    db.commit()
+    return None
+
+
+@app.post("/auth/logout", status_code=204)
+def logout_all_sessions(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    now = datetime.now(timezone.utc)
+    db.execute(
+        update(UserSession)
+        .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    _audit(db, "auth.logout_all", actor=user)
+    db.commit()
+    return None
+
+
+@app.get("/merchants/verified", response_model=list[MerchantVerificationProfileResponse])
+def list_verified_merchants(db: Session = Depends(get_db)):
+    return list(db.scalars(
+        select(MerchantVerificationProfile)
+        .where(MerchantVerificationProfile.active == True)
+        .order_by(MerchantVerificationProfile.merchant_name)
+    ))
+
+
+@app.post("/admin/merchants", response_model=MerchantVerificationProfileResponse, status_code=201)
+def create_merchant_profile(
+    body: MerchantVerificationProfileCreate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    existing = db.scalar(
+        select(MerchantVerificationProfile).where(
+            MerchantVerificationProfile.merchant_slug == body.merchant_slug
+        )
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="A merchant profile with this slug already exists.")
+    item = MerchantVerificationProfile(
+        merchant_slug=body.merchant_slug,
+        merchant_name=body.merchant_name,
+        provider=body.provider,
+        verified_destination=body.verified_destination,
+        active=body.active,
+        verified_by=admin.id,
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.patch("/admin/merchants/{merchant_slug}", response_model=MerchantVerificationProfileResponse)
+def update_merchant_profile(
+    merchant_slug: str,
+    body: MerchantVerificationProfileUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    item = db.scalar(
+        select(MerchantVerificationProfile).where(
+            MerchantVerificationProfile.merchant_slug == merchant_slug
+        )
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Merchant profile not found.")
+    if body.merchant_name is not None:
+        item.merchant_name = body.merchant_name
+    if body.provider is not None:
+        item.provider = body.provider
+    if body.verified_destination is not None:
+        item.verified_destination = body.verified_destination
+    if body.active is not None:
+        item.active = body.active
+    db.commit()
+    db.refresh(item)
+    return item
 
 
 def _provider_slug(name: str) -> str:
@@ -1509,6 +2770,7 @@ def admin_test_api_provider(provider_id: int, db: Session = Depends(get_db), _: 
     item = db.get(APIProvider, provider_id)
     if item is None:
         raise HTTPException(status_code=404, detail="API provider not found.")
+    started_at = time.perf_counter()
     if item.built_in:
         try:
             get_health()
@@ -1527,6 +2789,15 @@ def admin_test_api_provider(provider_id: int, db: Session = Depends(get_db), _: 
         status_value, response_status, message = test_provider_connection(item, item.credential)
     item.connection_status = "reachable_unverified" if status_value == "reachable" else status_value
     item.last_tested_at = datetime.now(timezone.utc)
+    _record_provider_health(
+        db,
+        item,
+        check_type="manual",
+        status=status_value,
+        response_status=response_status,
+        response_time_ms=round((time.perf_counter() - started_at) * 1000),
+        detail=message,
+    )
     db.execute(
         update(BankProviderConfig)
         .where(BankProviderConfig.provider_id == item.id)
@@ -1540,6 +2811,14 @@ def admin_test_api_provider(provider_id: int, db: Session = Depends(get_db), _: 
 def admin_api_provider_stats(db: Session = Depends(get_db), _: User = Depends(require_admin)):
     providers = list(db.scalars(select(APIProvider)))
     history = list(db.scalars(select(APIVerificationHistory)))
+    health_checks = list(db.scalars(
+        select(ProviderHealthCheck)
+        .order_by(ProviderHealthCheck.checked_at.desc())
+        .limit(10_000)
+    ))
+    health_by_provider: dict[int | None, list[ProviderHealthCheck]] = {}
+    for check in health_checks:
+        health_by_provider.setdefault(check.provider_id, []).append(check)
     return {
         "total_providers": len(providers),
         "active_providers": sum(item.active for item in providers),
@@ -1551,7 +2830,49 @@ def admin_api_provider_stats(db: Session = Depends(get_db), _: User = Depends(re
              "error_details": item.error_details, "requested_at": item.requested_at.isoformat()}
             for item in sorted((row for row in history if row.error_details), key=lambda row: row.requested_at, reverse=True)[:10]
         ],
+        "health": [
+            {
+                "provider_id": provider.id,
+                "provider_name": provider.name,
+                "checks_recorded": len(checks),
+                "last_status": checks[0].status if checks else "not_monitored",
+                "last_checked_at": checks[0].checked_at.isoformat() if checks else None,
+                "last_response_time_ms": checks[0].response_time_ms if checks else None,
+                "average_response_time_ms": (
+                    round(sum(row.response_time_ms for row in checks if row.response_time_ms is not None)
+                          / sum(row.response_time_ms is not None for row in checks))
+                    if any(row.response_time_ms is not None for row in checks)
+                    else None
+                ),
+                "recent_availability_percent": (
+                    round(
+                        100 * sum(row.status == "reachable" for row in checks[:20])
+                        / min(len(checks), 20)
+                    )
+                    if checks else None
+                ),
+            }
+            for provider in providers
+            for checks in [health_by_provider.get(provider.id, [])]
+        ],
     }
+
+
+@app.get(
+    "/admin/api-provider-health",
+    response_model=list[ProviderHealthCheckResponse],
+)
+def admin_api_provider_health(
+    provider_id: int | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(ProviderHealthCheck)
+    if provider_id is not None:
+        query = query.where(ProviderHealthCheck.provider_id == provider_id)
+    return list(db.scalars(
+        query.order_by(ProviderHealthCheck.checked_at.desc()).limit(500)
+    ))
 
 
 @app.get("/admin/api-verifications", response_model=list[ProviderVerificationHistoryResponse])
@@ -1575,7 +2896,8 @@ def admin_api_verification_history(
 @app.post("/transactions/evidence", status_code=201)
 async def upload_transaction_evidence(
     evidence: UploadFile = File(...),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
 ) -> dict[str, str]:
     extensions = {
         "image/jpeg": ".jpg",
@@ -1602,16 +2924,174 @@ async def upload_transaction_evidence(
             detail="Image content does not match its file type.",
         )
 
-    filename = f"{uuid.uuid4().hex}{extensions[detected_type]}"
+    filename = f"{uuid.uuid4().hex}{extensions[detected_type]}.enc"
+    encrypted = encrypt_secret(base64.b64encode(evidence_bytes).decode("ascii"))
+    if encrypted is None:
+        raise HTTPException(status_code=500, detail="Evidence encryption is unavailable.")
     with open(os.path.join(EVIDENCE_UPLOAD_DIR, filename), "wb") as target:
-        target.write(evidence_bytes)
-    return {"evidence_url": f"/uploads/evidence/{filename}"}
+        target.write(encrypted.encode("ascii"))
+    evidence_record = EvidenceRecord(
+        user_id=user.id,
+        filename=filename,
+        content_type=detected_type,
+        sha256=hashlib.sha256(evidence_bytes).hexdigest(),
+        size_bytes=len(evidence_bytes),
+    )
+    db.add(evidence_record)
+    db.flush()
+    _record_evidence_event(
+        db,
+        evidence_record,
+        actor_id=user.id,
+        action="uploaded",
+        metadata={"size_bytes": len(evidence_bytes), "content_type": detected_type},
+    )
+    db.commit()
+    return {"evidence_url": f"/transactions/evidence/{filename}"}
+
+
+@app.get("/transactions/evidence/{filename}")
+def download_transaction_evidence(
+    filename: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> Response:
+    record = db.scalar(
+        select(EvidenceRecord).where(
+            EvidenceRecord.filename == filename,
+            EvidenceRecord.user_id == user.id,
+        )
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    path = os.path.join(EVIDENCE_UPLOAD_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Evidence file is unavailable.")
+    with open(path, "rb") as evidence_file:
+        encrypted = evidence_file.read().decode("ascii")
+    try:
+        decrypted = decrypt_secret(encrypted)
+    except ValueError:
+        _record_evidence_event(
+            db,
+            record,
+            actor_id=user.id,
+            action="integrity_check_failed",
+            metadata={"reason": "Encrypted file authentication failed."},
+        )
+        db.commit()
+        raise HTTPException(status_code=500, detail="Evidence integrity check failed.") from None
+    if decrypted is None:
+        raise HTTPException(status_code=500, detail="Evidence could not be decrypted.")
+    content = base64.b64decode(decrypted)
+    actual_sha256 = hashlib.sha256(content).hexdigest()
+    if not hmac.compare_digest(actual_sha256, record.sha256):
+        _record_evidence_event(
+            db,
+            record,
+            actor_id=user.id,
+            action="integrity_check_failed",
+            metadata={"actual_sha256": actual_sha256},
+        )
+        db.commit()
+        raise HTTPException(status_code=500, detail="Evidence integrity check failed.")
+    _record_evidence_event(
+        db,
+        record,
+        actor_id=user.id,
+        action="downloaded",
+        metadata={"integrity_verified": True},
+    )
+    db.commit()
+    return Response(
+        content=content,
+        media_type=record.content_type,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+def _evidence_custody_response(
+    db: Session,
+    record: EvidenceRecord,
+) -> dict[str, object]:
+    events = list(db.scalars(
+        select(EvidenceCustodyEvent)
+        .where(EvidenceCustodyEvent.evidence_id == record.id)
+        .order_by(EvidenceCustodyEvent.id)
+    ))
+    return {
+        "evidence_id": record.id,
+        "content_sha256": record.sha256,
+        "chain_valid": _evidence_chain_is_valid(events),
+        "events": events,
+    }
+
+
+@app.get(
+    "/transactions/evidence/{filename}/custody",
+    response_model=EvidenceCustodyResponse,
+)
+def transaction_evidence_custody(
+    filename: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    record = db.scalar(
+        select(EvidenceRecord).where(
+            EvidenceRecord.filename == filename,
+            EvidenceRecord.user_id == user.id,
+        )
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    return _evidence_custody_response(db, record)
+
+
+@app.get(
+    "/admin/evidence/{evidence_id}/custody",
+    response_model=EvidenceCustodyResponse,
+)
+def admin_evidence_custody(
+    evidence_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    record = db.get(EvidenceRecord, evidence_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    return _evidence_custody_response(db, record)
 
 
 @app.post("/transactions/verify", response_model=TransactionResponse, status_code=201)
 def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if body.evidence_url and not body.evidence_url.startswith("/uploads/evidence/"):
+    evidence_record = None
+    if body.evidence_url and not body.evidence_url.startswith(("/uploads/evidence/", "/transactions/evidence/")):
         raise HTTPException(status_code=400, detail="Invalid evidence URL.")
+    if body.evidence_url and body.evidence_url.startswith("/transactions/evidence/"):
+        evidence_filename = os.path.basename(body.evidence_url)
+        evidence_record = db.scalar(
+            select(EvidenceRecord).where(
+                EvidenceRecord.filename == evidence_filename,
+                EvidenceRecord.user_id == user.id,
+            )
+        )
+        if evidence_record is None:
+            raise HTTPException(status_code=404, detail="Evidence not found or not owned by this user.")
+    merchant_profile = (
+        db.scalar(
+            select(MerchantVerificationProfile).where(
+                MerchantVerificationProfile.merchant_slug == body.merchant_slug,
+                MerchantVerificationProfile.active == True,
+            )
+        )
+        if body.merchant_slug
+        else None
+    )
+    effective_expected_destination = (
+        merchant_profile.verified_destination
+        if merchant_profile
+        else body.expected_destination
+    )
     tx_reference = body.reference
     has_receipt_identifier = bool(body.reference or body.qr_data)
     bank_config = (
@@ -1701,10 +3181,31 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
                     "Enter a transaction reference or QR data for verification.",
                 )
             else:
+                health_started_at = time.perf_counter()
                 connector_result = verify_provider_transaction(
                     dynamic_provider, dynamic_provider.credential, reference=body.reference,
                     amount=body.amount, account_number=body.account_number,
                     phone_number=body.phone_number, qr_data=body.qr_data,
+                    recipient_name=body.expected_recipient,
+                )
+                health_status = (
+                    "authentication_failed"
+                    if connector_result.response_status in (401, 403)
+                    else "reachable"
+                    if connector_result.response_status is not None
+                    and connector_result.response_status < 500
+                    else "unavailable"
+                )
+                _record_provider_health(
+                    db,
+                    dynamic_provider,
+                    check_type="verification",
+                    status=health_status,
+                    response_status=connector_result.response_status,
+                    response_time_ms=round(
+                        (time.perf_counter() - health_started_at) * 1000
+                    ),
+                    detail=connector_result.message,
                 )
             result = ChekiResult(
                 connector_result.status == "verified", False,
@@ -1798,6 +3299,7 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
     reasons = list(result.reasons)
     extra_points = 0
     entered_amount_mismatch = False
+    entered_recipient_mismatch = False
     if body.amount is not None and result.amount is not None and abs(body.amount - result.amount) > 0.01:
         verified = False
         entered_amount_mismatch = True
@@ -1807,6 +3309,18 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         )
     elif not verified:
         extra_points = 35
+    actual_recipient = result.details.get("recipient_name") or result.details.get("receiverName")
+    recipient_status, recipient_findings = recipient_rules(
+        expected=body.expected_recipient,
+        actual=actual_recipient if isinstance(actual_recipient, str) else None,
+    )
+    if recipient_status == "mismatch":
+        verified = False
+        entered_recipient_mismatch = True
+        extra_points = max(extra_points, 80)
+        reasons.append("Provider recipient does not match the intended recipient.")
+    elif recipient_status == "unable_to_verify":
+        reasons.append("Provider did not return recipient details; the intended recipient could not be verified.")
 
     assessment = fraud_scorer.assess(
         amount=amount, hour=datetime.now(timezone.utc).hour,
@@ -1822,6 +3336,19 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
             provider_history.error_details = (
                 "Provider confirmed a transaction, but its amount does not match the submitted amount."
             )
+    if entered_recipient_mismatch and (bank_config or dynamic_provider):
+        verification_details["verification_status"] = "not_verified"
+        if provider_history:
+            provider_history.status = "not_verified"
+            provider_history.error_details = (
+                "Provider confirmed a transaction, but the recipient does not match the intended recipient."
+            )
+    if body.expected_recipient:
+        verification_details["recipient_verification"] = {
+            "status": recipient_status,
+            "expected_recipient": body.expected_recipient,
+            "actual_recipient": actual_recipient if isinstance(actual_recipient, str) else None,
+        }
     if bank_config:
         final_status = str(
             verification_details.get("verification_status")
@@ -1844,12 +3371,22 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
     duplicate_ref = bool(tx_reference and any(
         t.provider == provider_display_name and t.reference == tx_reference for t in history))
     image_hash = None
+    image_analysis = None
     if body.evidence_url:
         path = os.path.join(EVIDENCE_UPLOAD_DIR, os.path.basename(body.evidence_url))
         if os.path.isfile(path):
             with open(path, "rb") as image_file:
-                image_hash = hashlib.sha256(image_file.read()).hexdigest()
+                stored = image_file.read()
+            if path.endswith(".enc"):
+                decrypted = decrypt_secret(stored.decode("ascii"))
+                image_bytes = base64.b64decode(decrypted) if decrypted else b""
+            else:
+                image_bytes = stored
+            image_hash = hashlib.sha256(image_bytes).hexdigest()
+            image_analysis = analyze_receipt_image(image_bytes)
     duplicate_hash = bool(image_hash and any((t.verification_details or {}).get("receipt_sha256") == image_hash for t in history))
+    if image_analysis is not None:
+        verification_details["receipt_manipulation_analysis"] = image_analysis
     findings = payment_rules(provider=body.bank, reference=body.reference or ("QR data supplied" if body.qr_data else None), amount=amount,
         existing_duplicate=duplicate_ref, velocity=len(recent),
         failed_attempts=sum(t.verification_status in {
@@ -1858,8 +3395,31 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
     findings += receipt_rules(image_hash=image_hash, duplicate_hash=duplicate_hash,
         entered_amount=body.amount, actual_amount=amount,
         required_missing=(["provider"] if not body.bank else []) + (["transaction reference or QR data"] if not has_receipt_identifier else []) + (["valid transaction amount"] if amount <= 0 else []))
-    score, level, action = classify_rules(findings, max(extra_points, assessment.score if not findings else 0))
-    verification_details["triggered_rules"] = [f.as_dict() for f in findings]
+    qr_findings = qr_destination_rules(
+        qr_data=body.qr_data,
+        expected_destination=effective_expected_destination,
+    )
+    findings += qr_findings
+    findings += recipient_findings
+    verification_details["qr_destination_status"] = (
+        "suspicious" if qr_findings
+        else "verified" if body.qr_data and effective_expected_destination
+        else "decoded" if body.qr_data
+        else "not_applicable"
+    )
+    if merchant_profile:
+        verification_details["merchant_profile"] = {
+            "merchant_slug": merchant_profile.merchant_slug,
+            "merchant_name": merchant_profile.merchant_name,
+            "verified_destination": merchant_profile.verified_destination,
+        }
+    unified = assess_comprehensive(
+        base_assessment=assessment,
+        base_score=max(extra_points, assessment.score if not findings else 0),
+        additional_findings=findings,
+    )
+    score, level, action = unified.score, unified.level, unified.action
+    verification_details["triggered_rules"] = unified.triggered_rules
     verification_details["recommended_action"] = action
     if provider_history is None:
         legacy_status = "verified" if verified else "not_verified" if entered_amount_mismatch else "unable_to_verify"
@@ -1871,6 +3431,77 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
             error_details=(reasons[0][:1000] if reasons and legacy_status != "verified" else None),
             user_id=user.id,
         )
+    checked_at = datetime.now(timezone.utc)
+    final_verification_status = str(
+        verification_details.get("verification_status")
+        or ("verified" if verified else "unable_to_verify")
+    )
+    original_score = score
+    score, learned_score = _apply_feedback_learning(
+        db,
+        score=score,
+        amount=amount,
+        model_score=assessment.model_score,
+        kind="receipt",
+        verification_status=final_verification_status,
+    )
+    level, action = _risk_level_and_action(score, "receipt")
+    verification_details["recommended_action"] = action
+    if learned_score is not None:
+        verification_details["feedback_learning"] = {
+            "estimate": learned_score,
+            "adjusted": score != original_score,
+        }
+        if score != original_score:
+            reasons.append(
+                f"Reviewed feedback adjusted the risk score from {original_score} to {score} "
+                f"(feedback model estimate: {learned_score}/100)."
+            )
+    explicit_provider_status = verification_details.get("provider_status")
+    returned_reference = verification_details.get("provider_reference")
+    returned_amount = result.amount
+    has_explicit_result = (
+        explicit_provider_status is not None
+        or result.response_status is not None
+        or verified
+    )
+    evidence_score = None
+    evidence_level = "unavailable"
+    evidence_basis = "The provider did not return enough information to assess verification evidence."
+    if verified:
+        evidence_score = (
+            95 if returned_reference is not None and returned_amount is not None
+            else 80
+        )
+        evidence_level = "high" if evidence_score >= 90 else "moderate"
+        evidence_basis = (
+            "Provider confirmed the receipt and returned matching reference and amount."
+            if evidence_score >= 90
+            else "Provider explicitly confirmed the receipt; independent field matching was limited."
+        )
+    elif final_verification_status == "not_verified" and has_explicit_result:
+        evidence_score = 80
+        evidence_level = "moderate"
+        evidence_basis = "Provider explicitly rejected or did not match the submitted receipt."
+    verification_details["source"] = {
+        "provider": (
+            dynamic_provider.name if dynamic_provider
+            else bank_config.bank_name if bank_config
+            else provider_display_name
+        ),
+        "provider_type": (
+            verification_details.get("provider_type")
+            or ("provider_api" if dynamic_provider and not dynamic_provider.built_in else "third_party")
+        ),
+        "response_status": result.response_status,
+    }
+    verification_details["checked_at"] = checked_at.isoformat()
+    verification_details["confidence"] = {
+        "score": evidence_score,
+        "level": evidence_level,
+        "basis": evidence_basis,
+        "is_probability": False,
+    }
     if image_hash:
         verification_details["receipt_sha256"] = image_hash
     db.add(provider_history)
@@ -1886,7 +3517,18 @@ def verify_receipt(body: ReceiptSubmission, db: Session = Depends(get_db), user:
         reasons=reasons + assessment.reasons + [f"{f.rule_id}: {f.explanation}" for f in findings], verification_details=verification_details,
         review_status="Open",
     )
-    db.add(item); db.commit(); db.refresh(item)
+    db.add(item)
+    db.flush()
+    if evidence_record is not None:
+        _record_evidence_event(
+            db,
+            evidence_record,
+            actor_id=user.id,
+            action="attached_to_transaction",
+            metadata={"transaction_id": item.id},
+        )
+    db.commit()
+    db.refresh(item)
     return item
 
 
@@ -1905,15 +3547,50 @@ def score_transfer(body: TransferSubmission, db: Session = Depends(get_db), user
         existing_duplicate=False, velocity=len(recent),
         failed_attempts=sum(t.verification_status == "unverified" for t in recent))
     findings = [f for f in findings if f.rule_id != "R01"]
-    score, level, action = classify_rules(findings, assessment.score)
-    if body.new_recipient and body.sim_changed and body.amount >= 50_000:
+    unified = assess_comprehensive(
+        base_assessment=assessment,
+        additional_findings=findings,
+    )
+    score, level, action = unified.score, unified.level, unified.action
+    severe_transfer = (
+        body.new_recipient and body.sim_changed and body.amount >= 50_000
+    )
+    if severe_transfer:
         score = max(score, 85)
         level, action = "high", "hold"
+    reasons = assessment.reasons + [
+        f"{finding.rule_id}: {finding.explanation}" for finding in findings
+    ]
+    original_score = score
+    score, learned_score = _apply_feedback_learning(
+        db,
+        score=score,
+        amount=body.amount,
+        model_score=assessment.model_score,
+        kind="transfer",
+        verification_status="not_applicable",
+    )
+    level, action = _risk_level_and_action(score, "transfer")
+    if severe_transfer and score >= 60:
+        action = "hold"
+    if learned_score is not None and score != original_score:
+        reasons.append(
+            f"Reviewed feedback adjusted the risk score from {original_score} to {score} "
+            f"(feedback model estimate: {learned_score}/100)."
+        )
     item = Transaction(
         user_id=user.id, kind="transfer", provider=None, reference=None, amount=body.amount,
         verification_status="not_applicable", risk_score=score, model_score=assessment.model_score,
-        risk_level=level, action=action, reasons=assessment.reasons + [f"{f.rule_id}: {f.explanation}" for f in findings],
-        verification_details={"triggered_rules": [f.as_dict() for f in findings], "recommended_action": action},
+        risk_level=level, action=action, reasons=reasons,
+        verification_details={
+            "triggered_rules": [f.as_dict() for f in findings],
+            "recommended_action": action,
+            **(
+                {"feedback_learning": {"estimate": learned_score, "adjusted": score != original_score}}
+                if learned_score is not None
+                else {}
+            ),
+        },
         review_status="Open",
     )
     db.add(item); db.commit(); db.refresh(item)
@@ -1926,13 +3603,35 @@ def analyze_submitted_sms(body: SmsSubmission, db: Session = Depends(get_db), us
     previous = db.scalar(select(Transaction).where(Transaction.user_id == user.id, Transaction.kind == "sms", Transaction.reference == event_hash))
     if previous:
         return previous
-    findings = sms_rules(text=body.body, sender=body.sender)
-    score, level, action = classify_rules(findings)
+    assessment = assess_comprehensive(message=body.body, sender=body.sender)
+    score, level, action = assessment.score, assessment.level, assessment.action
+    original_score = score
+    score, learned_score = _apply_feedback_learning(
+        db,
+        score=score,
+        amount=0,
+        model_score=assessment.model_score,
+        kind="sms",
+        verification_status="not_applicable",
+    )
+    level, action = _risk_level_and_action(score, "sms")
+    reasons = list(assessment.reasons)
+    if learned_score is not None and score != original_score:
+        reasons.append(
+            f"Reviewed feedback adjusted the risk score from {original_score} to {score} "
+            f"(feedback model estimate: {learned_score}/100)."
+        )
     item = Transaction(user_id=user.id, kind="sms", provider=None, reference=event_hash,
-        amount=0, verification_status="not_applicable", risk_score=score, model_score=0,
-        risk_level=level, action=action, reasons=[f"{f.rule_id}: {f.explanation}" for f in findings],
-        verification_details={"sender": body.sender, "triggered_rules": [f.as_dict() for f in findings],
-            "recommended_action": action, "received_at": body.received_at.isoformat() if body.received_at else None},
+        amount=0, verification_status="not_applicable", risk_score=score, model_score=assessment.model_score,
+        risk_level=level, action=action, reasons=reasons,
+        verification_details={"sender": body.sender, "triggered_rules": assessment.triggered_rules,
+            "recommended_action": action,
+            **(
+                {"feedback_learning": {"estimate": learned_score, "adjusted": score != original_score}}
+                if learned_score is not None
+                else {}
+            ),
+            "received_at": body.received_at.isoformat() if body.received_at else None},
         review_status="Open")
     db.add(item); db.commit(); db.refresh(item)
     return item
@@ -1947,15 +3646,1072 @@ def admin_alerts(db: Session = Depends(get_db), _: User = Depends(require_admin)
 
 
 @app.patch("/admin/alerts/{transaction_id}", response_model=TransactionResponse)
-def admin_update_alert(transaction_id: int, body: ReviewUpdate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def admin_update_alert(transaction_id: int, body: ReviewUpdate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     item = db.get(Transaction, transaction_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Alert not found.")
     item.review_status = body.status
+    _audit(db, "alert.review_status_updated", actor=admin,
+           resource_type="transaction", resource_id=item.id,
+           metadata={"review_status": body.status})
     db.commit(); db.refresh(item)
     return item
+
+
+@app.post(
+    "/transactions/{transaction_id}/escalations",
+    response_model=IncidentEscalationResponse,
+    status_code=201,
+)
+def create_incident_escalation(
+    transaction_id: int,
+    body: IncidentEscalationCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    transaction = db.get(Transaction, transaction_id)
+    if transaction is None or transaction.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Transaction not found.")
+    if transaction.risk_score < 60 and transaction.verification_status not in {
+        "unverified", "not_verified", "unable_to_verify", "connection_error", "pending"
+    }:
+        raise HTTPException(
+            status_code=422,
+            detail="Only high-risk or unresolved transactions can be escalated.",
+        )
+    existing = db.scalar(
+        select(IncidentEscalation).where(
+            IncidentEscalation.transaction_id == transaction.id,
+            IncidentEscalation.reporter_id == user.id,
+            IncidentEscalation.status.in_(("open", "assigned", "investigating")),
+        )
+    )
+    if existing is not None:
+        return existing
+    item = IncidentEscalation(
+        transaction_id=transaction.id,
+        reporter_id=user.id,
+        team=body.team,
+        reason=body.reason,
+        priority="critical" if transaction.risk_score >= 80 else "high",
+        status="open",
+    )
+    db.add(item)
+    db.flush()
+    _audit(
+        db,
+        "incident.escalated",
+        actor=user,
+        resource_type="transaction",
+        resource_id=transaction.id,
+        metadata={"escalation_id": item.id, "team": item.team, "priority": item.priority},
+    )
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.get(
+    "/transactions/escalations",
+    response_model=list[IncidentEscalationResponse],
+)
+def list_my_incident_escalations(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return list(db.scalars(
+        select(IncidentEscalation)
+        .where(IncidentEscalation.reporter_id == user.id)
+        .order_by(IncidentEscalation.created_at.desc())
+        .limit(100)
+    ))
+
+
+@app.get(
+    "/admin/escalations",
+    response_model=list[IncidentEscalationResponse],
+)
+def admin_list_incident_escalations(
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(IncidentEscalation)
+    if status_filter:
+        if status_filter not in {"open", "assigned", "investigating", "resolved", "rejected"}:
+            raise HTTPException(status_code=422, detail="Invalid escalation status.")
+        query = query.where(IncidentEscalation.status == status_filter)
+    return list(db.scalars(
+        query.order_by(IncidentEscalation.created_at.desc()).limit(200)
+    ))
+
+
+@app.patch(
+    "/admin/escalations/{escalation_id}",
+    response_model=IncidentEscalationResponse,
+)
+def admin_update_incident_escalation(
+    escalation_id: int,
+    body: IncidentEscalationUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    item = db.get(IncidentEscalation, escalation_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Escalation not found.")
+    if "assigned_admin_id" in body.model_fields_set:
+        if body.assigned_admin_id is not None:
+            assigned_admin = db.get(User, body.assigned_admin_id)
+            if assigned_admin is None or assigned_admin.role != "admin":
+                raise HTTPException(status_code=422, detail="Assigned user must be an administrator.")
+        item.assigned_admin_id = body.assigned_admin_id
+    elif body.status == "assigned" and item.assigned_admin_id is None:
+        item.assigned_admin_id = admin.id
+    item.status = body.status
+    if "admin_note" in body.model_fields_set:
+        item.admin_note = body.admin_note
+    _audit(
+        db,
+        "incident.escalation_updated",
+        actor=admin,
+        resource_type="incident_escalation",
+        resource_id=item.id,
+        metadata={"status": item.status, "assigned_admin_id": item.assigned_admin_id},
+    )
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.post(
+    "/transactions/{transaction_id}/feedback",
+    response_model=TransactionFeedbackResponse,
+    status_code=201,
+)
+def submit_transaction_feedback(
+    transaction_id: int,
+    body: TransactionFeedbackCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    transaction = db.get(Transaction, transaction_id)
+    if transaction is None or transaction.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Transaction not found.")
+    feedback = db.scalar(
+        select(TransactionFeedback).where(
+            TransactionFeedback.transaction_id == transaction.id,
+            TransactionFeedback.user_id == user.id,
+        )
+    )
+    if feedback is not None:
+        training_sample = db.scalar(
+            select(FraudFeedbackTrainingSample).where(
+                FraudFeedbackTrainingSample.feedback_id == feedback.id
+            )
+        )
+        if training_sample is not None:
+            db.delete(training_sample)
+    if feedback is None:
+        feedback = TransactionFeedback(
+            transaction_id=transaction.id,
+            user_id=user.id,
+            feedback_type=body.feedback_type,
+            comment=body.comment,
+        )
+        db.add(feedback)
+    else:
+        feedback.feedback_type = body.feedback_type
+        feedback.comment = body.comment
+        feedback.status = "pending"
+        feedback.reviewed_by = None
+        feedback.review_note = None
+    db.flush()
+    _audit(
+        db,
+        "transaction.feedback_submitted",
+        actor=user,
+        resource_type="transaction",
+        resource_id=transaction.id,
+        metadata={"feedback_id": feedback.id, "feedback_type": feedback.feedback_type},
+    )
+    db.commit()
+    db.refresh(feedback)
+    return feedback
+
+
+@app.get(
+    "/transactions/feedback",
+    response_model=list[TransactionFeedbackResponse],
+)
+def list_my_transaction_feedback(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return list(db.scalars(
+        select(TransactionFeedback)
+        .where(TransactionFeedback.user_id == user.id)
+        .order_by(TransactionFeedback.created_at.desc())
+        .limit(100)
+    ))
+
+
+@app.get(
+    "/admin/transaction-feedback",
+    response_model=list[TransactionFeedbackResponse],
+)
+def admin_list_transaction_feedback(
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(TransactionFeedback)
+    if status_filter:
+        if status_filter not in {"pending", "accepted", "rejected", "needs_info"}:
+            raise HTTPException(status_code=422, detail="Invalid feedback review status.")
+        query = query.where(TransactionFeedback.status == status_filter)
+    return list(db.scalars(
+        query.order_by(TransactionFeedback.created_at.desc()).limit(500)
+    ))
+
+
+@app.patch(
+    "/admin/transaction-feedback/{feedback_id}",
+    response_model=TransactionFeedbackResponse,
+)
+def admin_review_transaction_feedback(
+    feedback_id: int,
+    body: TransactionFeedbackReview,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    feedback = db.get(TransactionFeedback, feedback_id)
+    if feedback is None:
+        raise HTTPException(status_code=404, detail="Transaction feedback not found.")
+    feedback.status = body.status
+    feedback.reviewed_by = admin.id
+    feedback.review_note = body.review_note
+    training_sample = db.scalar(
+        select(FraudFeedbackTrainingSample).where(
+            FraudFeedbackTrainingSample.feedback_id == feedback.id
+        )
+    )
+    privacy_settings = db.get(UserPrivacySettings, feedback.user_id)
+    learning_consent = bool(
+        privacy_settings and privacy_settings.fraud_model_training_consent
+    )
+    if body.status == "accepted" and learning_consent:
+        transaction = db.get(Transaction, feedback.transaction_id)
+        if transaction is None:
+            raise HTTPException(status_code=404, detail="Feedback transaction not found.")
+        label = (
+            0
+            if feedback.feedback_type == "false_positive"
+            else 1
+            if feedback.feedback_type == "missed_fraud"
+            else int(transaction.risk_score >= 50)
+        )
+        feature_values = feedback_features(
+            amount=float(transaction.amount),
+            risk_score=transaction.risk_score,
+            model_score=transaction.model_score,
+            kind=transaction.kind,
+            verification_status=transaction.verification_status,
+        )
+        if training_sample is None:
+            training_sample = FraudFeedbackTrainingSample(
+                feedback_id=feedback.id,
+                transaction_id=transaction.id,
+                features=feature_values,
+                label=label,
+                reviewed_by=admin.id,
+            )
+            db.add(training_sample)
+        else:
+            training_sample.transaction_id = transaction.id
+            training_sample.features = feature_values
+            training_sample.label = label
+            training_sample.reviewed_by = admin.id
+    elif training_sample is not None:
+        db.delete(training_sample)
+    _audit(
+        db,
+        "transaction.feedback_reviewed",
+        actor=admin,
+        resource_type="transaction_feedback",
+        resource_id=feedback.id,
+        metadata={
+            "status": feedback.status,
+            "used_for_learning": body.status == "accepted" and learning_consent,
+        },
+    )
+    db.commit()
+    db.refresh(feedback)
+    return feedback
 
 
 @app.get("/transactions", response_model=list[TransactionResponse])
 def transaction_history(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return list(db.scalars(select(Transaction).where(Transaction.user_id == user.id).order_by(Transaction.created_at.desc()).limit(50)))
+
+
+@app.get("/notifications", response_model=list[UserNotificationResponse])
+def list_user_notifications(
+    unread_only: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    query = select(UserNotification).where(UserNotification.user_id == user.id)
+    if unread_only:
+        query = query.where(UserNotification.read_at.is_(None))
+    return list(
+        db.scalars(
+            query.order_by(UserNotification.created_at.desc()).limit(100)
+        )
+    )
+
+
+@app.patch(
+    "/notifications/{notification_id}/read",
+    response_model=UserNotificationResponse,
+)
+def mark_notification_read(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    notification = db.get(UserNotification, notification_id)
+    if notification is None or notification.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+    if notification.read_at is None:
+        notification.read_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(notification)
+    return notification
+
+
+@app.get("/privacy/settings", response_model=UserPrivacySettingsResponse)
+def get_privacy_settings(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    settings_record = db.get(UserPrivacySettings, user.id)
+    if settings_record is None:
+        return UserPrivacySettingsResponse(
+            fraud_model_training_consent=False,
+            updated_at=None,
+        )
+    return settings_record
+
+
+@app.put("/privacy/settings", response_model=UserPrivacySettingsResponse)
+def update_privacy_settings(
+    body: UserPrivacySettingsUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    settings_record = db.get(UserPrivacySettings, user.id)
+    if settings_record is None:
+        settings_record = UserPrivacySettings(
+            user_id=user.id,
+            fraud_model_training_consent=body.fraud_model_training_consent,
+        )
+        db.add(settings_record)
+    else:
+        settings_record.fraud_model_training_consent = (
+            body.fraud_model_training_consent
+        )
+    if not body.fraud_model_training_consent:
+        feedback_ids = select(TransactionFeedback.id).where(
+            TransactionFeedback.user_id == user.id
+        )
+        db.execute(
+            delete(FraudFeedbackTrainingSample).where(
+                FraudFeedbackTrainingSample.feedback_id.in_(feedback_ids)
+            )
+        )
+    _audit(
+        db,
+        "privacy.settings_updated",
+        actor=user,
+        resource_type="user_privacy_settings",
+        resource_id=user.id,
+        metadata={
+            "fraud_model_training_consent": body.fraud_model_training_consent
+        },
+    )
+    db.commit()
+    db.refresh(settings_record)
+    return settings_record
+
+
+@app.get("/privacy/data-export")
+def export_personal_data(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    transactions = list(
+        db.scalars(
+            select(Transaction)
+            .where(Transaction.user_id == user.id)
+            .order_by(Transaction.created_at.desc())
+        )
+    )
+    reports = list(
+        db.scalars(
+            select(CommunityReport)
+            .where(CommunityReport.user_id == user.id)
+            .order_by(CommunityReport.created_at.desc())
+        )
+    )
+    feedback = list(
+        db.scalars(
+            select(TransactionFeedback)
+            .where(TransactionFeedback.user_id == user.id)
+            .order_by(TransactionFeedback.created_at.desc())
+        )
+    )
+    escalations = list(
+        db.scalars(
+            select(IncidentEscalation)
+            .where(IncidentEscalation.reporter_id == user.id)
+            .order_by(IncidentEscalation.created_at.desc())
+        )
+    )
+    evidence = list(
+        db.scalars(
+            select(EvidenceRecord)
+            .where(EvidenceRecord.user_id == user.id)
+            .order_by(EvidenceRecord.created_at.desc())
+        )
+    )
+    sessions = list(
+        db.scalars(
+            select(UserSession)
+            .where(UserSession.user_id == user.id)
+            .order_by(UserSession.created_at.desc())
+        )
+    )
+    notifications = list(
+        db.scalars(
+            select(UserNotification)
+            .where(UserNotification.user_id == user.id)
+            .order_by(UserNotification.created_at.desc())
+        )
+    )
+    verification_history = list(
+        db.scalars(
+            select(APIVerificationHistory)
+            .where(APIVerificationHistory.user_id == user.id)
+            .order_by(APIVerificationHistory.requested_at.desc())
+        )
+    )
+    data_requests = list(
+        db.scalars(
+            select(UserDataRequest)
+            .where(UserDataRequest.user_id == user.id)
+            .order_by(UserDataRequest.created_at.desc())
+        )
+    )
+    expected_payments = list(
+        db.scalars(
+            select(ExpectedPayment)
+            .where(ExpectedPayment.user_id == user.id)
+            .order_by(ExpectedPayment.created_at.desc())
+        )
+    )
+    privacy_settings = db.get(UserPrivacySettings, user.id)
+    _audit(
+        db,
+        "privacy.data_exported",
+        actor=user,
+        resource_type="user",
+        resource_id=user.id,
+    )
+    db.commit()
+    return jsonable_encoder(
+        {
+            "exported_at": datetime.now(timezone.utc),
+            "account": {
+                "id": user.id,
+                "email": user.email,
+                "role": user.role,
+                "created_at": user.created_at,
+            },
+            "privacy_settings": (
+                UserPrivacySettingsResponse.model_validate(
+                    privacy_settings
+                ).model_dump(mode="json")
+                if privacy_settings
+                else {"fraud_model_training_consent": False, "updated_at": None}
+            ),
+            "transactions": [
+                TransactionResponse.model_validate(item).model_dump(mode="json")
+                for item in transactions
+            ],
+            "community_reports": [
+                CommunityReportResponse.model_validate(item).model_dump(mode="json")
+                for item in reports
+            ],
+            "feedback": [
+                TransactionFeedbackResponse.model_validate(item).model_dump(
+                    mode="json"
+                )
+                for item in feedback
+            ],
+            "escalations": [
+                IncidentEscalationResponse.model_validate(item).model_dump(
+                    mode="json"
+                )
+                for item in escalations
+            ],
+            "evidence": [
+                {
+                    "filename": item.filename,
+                    "content_type": item.content_type,
+                    "sha256": item.sha256,
+                    "size_bytes": item.size_bytes,
+                    "created_at": item.created_at,
+                }
+                for item in evidence
+            ],
+            "sessions": [
+                UserSessionResponse.model_validate(item).model_dump(mode="json")
+                for item in sessions
+            ],
+            "notifications": [
+                UserNotificationResponse.model_validate(item).model_dump(
+                    mode="json"
+                )
+                for item in notifications
+            ],
+            "provider_verification_history": [
+                ProviderVerificationHistoryResponse.model_validate(item).model_dump(
+                    mode="json"
+                )
+                for item in verification_history
+            ],
+            "expected_payments": [
+                {
+                    "id": item.id,
+                    "provider": item.provider,
+                    "expected_amount": item.expected_amount,
+                    "reference": item.reference,
+                    "description": item.description,
+                    "created_at": item.created_at,
+                }
+                for item in expected_payments
+            ],
+            "data_requests": [
+                UserDataRequestResponse.model_validate(item).model_dump(
+                    mode="json"
+                )
+                for item in data_requests
+            ],
+        }
+    )
+
+
+@app.post(
+    "/privacy/deletion-requests",
+    response_model=UserDataRequestResponse,
+    status_code=201,
+)
+def create_account_deletion_request(
+    body: UserDataDeletionRequestCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role == "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Administrator accounts cannot request self-service deletion.",
+        )
+    existing = db.scalar(
+        select(UserDataRequest).where(
+            UserDataRequest.user_id == user.id,
+            UserDataRequest.request_type == "account_deletion",
+            UserDataRequest.status.in_(("pending", "in_review")),
+        )
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="An account deletion request is already being reviewed.",
+        )
+    request_item = UserDataRequest(
+        user_id=user.id,
+        requested_by_email=user.email,
+        request_type="account_deletion",
+        status="pending",
+        reason=body.reason,
+    )
+    db.add(request_item)
+    db.flush()
+    _audit(
+        db,
+        "privacy.deletion_requested",
+        actor=user,
+        resource_type="user_data_request",
+        resource_id=request_item.id,
+    )
+    db.commit()
+    db.refresh(request_item)
+    return request_item
+
+
+@app.get("/privacy/data-requests", response_model=list[UserDataRequestResponse])
+def list_my_data_requests(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return list(
+        db.scalars(
+            select(UserDataRequest)
+            .where(UserDataRequest.user_id == user.id)
+            .order_by(UserDataRequest.created_at.desc())
+            .limit(50)
+        )
+    )
+
+
+@app.delete("/privacy/data-requests/{request_id}", status_code=204)
+def cancel_data_request(
+    request_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    request_item = db.get(UserDataRequest, request_id)
+    if (
+        request_item is None
+        or request_item.user_id != user.id
+        or request_item.status != "pending"
+    ):
+        raise HTTPException(status_code=404, detail="Pending data request not found.")
+    request_item.status = "cancelled"
+    _audit(
+        db,
+        "privacy.deletion_request_cancelled",
+        actor=user,
+        resource_type="user_data_request",
+        resource_id=request_item.id,
+    )
+    db.commit()
+    return None
+
+
+@app.get(
+    "/admin/privacy/data-requests",
+    response_model=list[UserDataRequestResponse],
+)
+def admin_list_data_requests(
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = select(UserDataRequest)
+    if status_filter:
+        if status_filter not in {
+            "pending",
+            "in_review",
+            "cancelled",
+            "completed",
+            "rejected",
+        }:
+            raise HTTPException(status_code=422, detail="Invalid data request status.")
+        query = query.where(UserDataRequest.status == status_filter)
+    return list(
+        db.scalars(
+            query.order_by(UserDataRequest.created_at.desc()).limit(500)
+        )
+    )
+
+
+def _delete_user_personal_data(
+    db: Session,
+    user: User,
+    request_item: UserDataRequest,
+    admin: User,
+) -> None:
+    evidence = list(
+        db.scalars(select(EvidenceRecord).where(EvidenceRecord.user_id == user.id))
+    )
+    for record in evidence:
+        filename = record.filename
+        if os.path.basename(filename) != filename:
+            raise HTTPException(
+                status_code=500,
+                detail="Stored evidence path is invalid; deletion was stopped.",
+            )
+        path = os.path.join(EVIDENCE_UPLOAD_DIR, filename)
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Evidence could not be securely removed; retry the deletion.",
+                ) from exc
+
+    evidence_ids = [record.id for record in evidence]
+    if evidence_ids:
+        db.execute(
+            delete(EvidenceCustodyEvent).where(
+                EvidenceCustodyEvent.evidence_id.in_(evidence_ids)
+            )
+        )
+        db.execute(
+            delete(EvidenceRecord).where(EvidenceRecord.user_id == user.id)
+        )
+
+    feedback_ids = select(TransactionFeedback.id).where(
+        TransactionFeedback.user_id == user.id
+    )
+    db.execute(
+        delete(FraudFeedbackTrainingSample).where(
+            FraudFeedbackTrainingSample.feedback_id.in_(feedback_ids)
+        )
+    )
+    report_ids = select(CommunityReport.id).where(
+        CommunityReport.user_id == user.id
+    )
+    db.execute(
+        delete(FraudIntelligenceIndicator).where(
+            FraudIntelligenceIndicator.source_report_id.in_(report_ids)
+        )
+    )
+    db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user.id))
+    db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+    db.execute(
+        delete(APIVerificationHistory).where(APIVerificationHistory.user_id == user.id)
+    )
+    db.execute(delete(ExpectedPayment).where(ExpectedPayment.user_id == user.id))
+    db.execute(delete(UserNotification).where(UserNotification.user_id == user.id))
+    db.execute(
+        delete(IncidentEscalation).where(IncidentEscalation.reporter_id == user.id)
+    )
+    db.execute(
+        delete(TransactionFeedback).where(TransactionFeedback.user_id == user.id)
+    )
+    db.execute(delete(CommunityReport).where(CommunityReport.user_id == user.id))
+    db.execute(delete(Transaction).where(Transaction.user_id == user.id))
+    db.execute(delete(UserPrivacySettings).where(UserPrivacySettings.user_id == user.id))
+    db.execute(
+        update(SecurityAuditLog)
+        .where(SecurityAuditLog.actor_id == user.id)
+        .values(
+            actor_id=None,
+            actor_email=None,
+            resource_id=None,
+            ip_address=None,
+            user_agent=None,
+            metadata_json=None,
+        )
+    )
+    db.execute(
+        update(UserDataRequest)
+        .where(UserDataRequest.user_id == user.id)
+        .values(user_id=None, requested_by_email=None, reason=None)
+    )
+    request_item.status = "completed"
+    request_item.user_id = None
+    request_item.requested_by_email = None
+    request_item.reason = None
+    request_item.reviewed_by = admin.id
+    db.delete(user)
+    _audit(
+        db,
+        "privacy.deletion_completed",
+        actor=admin,
+        resource_type="user_data_request",
+        resource_id=request_item.id,
+    )
+    db.commit()
+
+
+@app.patch(
+    "/admin/privacy/data-requests/{request_id}",
+    response_model=UserDataRequestResponse,
+)
+def admin_update_data_request(
+    request_id: int,
+    body: AdminUserDataRequestUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    request_item = db.get(UserDataRequest, request_id)
+    if request_item is None:
+        raise HTTPException(status_code=404, detail="Data request not found.")
+    if request_item.status not in {"pending", "in_review"}:
+        raise HTTPException(status_code=409, detail="Data request is already closed.")
+    request_item.review_note = body.review_note
+    request_item.reviewed_by = admin.id
+    if body.status == "completed":
+        user = db.get(User, request_item.user_id) if request_item.user_id else None
+        if user is None:
+            raise HTTPException(status_code=404, detail="Requesting user not found.")
+        if user.role == "admin":
+            raise HTTPException(
+                status_code=409,
+                detail="Administrator accounts cannot be deleted by this workflow.",
+            )
+        _delete_user_personal_data(db, user, request_item, admin)
+        db.refresh(request_item)
+        return request_item
+    request_item.status = body.status
+    _audit(
+        db,
+        "privacy.deletion_request_reviewed",
+        actor=admin,
+        resource_type="user_data_request",
+        resource_id=request_item.id,
+        metadata={"status": request_item.status},
+    )
+    db.commit()
+    db.refresh(request_item)
+    return request_item
+
+
+def _fraud_model_window_metrics(
+    db: Session,
+    *,
+    start: datetime,
+    end: datetime,
+) -> FraudModelWindowMetrics:
+    count, mean_model, mean_risk, high_risk_count = db.execute(
+        select(
+            func.count(Transaction.id),
+            func.avg(Transaction.model_score),
+            func.avg(Transaction.risk_score),
+            func.sum(case((Transaction.risk_score >= 50, 1), else_=0)),
+        ).where(
+            Transaction.kind.in_(("receipt", "transfer")),
+            Transaction.created_at >= start,
+            Transaction.created_at < end,
+        )
+    ).one()
+    count_value = int(count or 0)
+    high_count = int(high_risk_count or 0)
+    return FraudModelWindowMetrics(
+        sample_count=count_value,
+        mean_model_score=float(mean_model) if mean_model is not None else None,
+        mean_risk_score=float(mean_risk) if mean_risk is not None else None,
+        high_risk_count=high_count,
+        high_risk_rate=high_count / count_value if count_value else None,
+    )
+
+
+def _fraud_model_reviewed_performance(
+    db: Session,
+    *,
+    start: datetime,
+    end: datetime,
+) -> FraudModelReviewedPerformance:
+    rows = db.execute(
+        select(Transaction.risk_score, Transaction.review_status).where(
+            Transaction.kind.in_(("receipt", "transfer")),
+            Transaction.created_at >= start,
+            Transaction.created_at < end,
+            Transaction.review_status.in_(("Confirmed Fraud", "False Positive")),
+        )
+    ).all()
+    true_positives = false_positives = true_negatives = false_negatives = 0
+    for score, review_status in rows:
+        predicted_fraud = score >= 50
+        confirmed_fraud = review_status == "Confirmed Fraud"
+        if predicted_fraud and confirmed_fraud:
+            true_positives += 1
+        elif predicted_fraud:
+            false_positives += 1
+        elif confirmed_fraud:
+            false_negatives += 1
+        else:
+            true_negatives += 1
+
+    sample_count = len(rows)
+    if not sample_count:
+        return FraudModelReviewedPerformance(
+            sample_count=0,
+            accuracy=None,
+            precision=None,
+            recall=None,
+            f1_score=None,
+            true_positives=0,
+            false_positives=0,
+            true_negatives=0,
+            false_negatives=0,
+        )
+    precision = (
+        true_positives / (true_positives + false_positives)
+        if true_positives + false_positives
+        else None
+    )
+    recall = (
+        true_positives / (true_positives + false_negatives)
+        if true_positives + false_negatives
+        else None
+    )
+    f1_score = None
+    if precision is not None and recall is not None:
+        f1_score = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall
+            else 0.0
+        )
+    return FraudModelReviewedPerformance(
+        sample_count=sample_count,
+        accuracy=(true_positives + true_negatives) / sample_count,
+        precision=precision,
+        recall=recall,
+        f1_score=f1_score,
+        true_positives=true_positives,
+        false_positives=false_positives,
+        true_negatives=true_negatives,
+        false_negatives=false_negatives,
+    )
+
+
+@app.get(
+    "/admin/fraud-model/monitoring",
+    response_model=FraudModelMonitoringResponse,
+)
+def admin_fraud_model_monitoring(
+    window_days: int = Query(default=7, ge=1, le=90),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+) -> FraudModelMonitoringResponse:
+    now = datetime.now(timezone.utc)
+    current_start = now - timedelta(days=window_days)
+    previous_start = now - timedelta(days=window_days * 2)
+    current = _fraud_model_window_metrics(
+        db, start=current_start, end=now
+    )
+    previous = _fraud_model_window_metrics(
+        db, start=previous_start, end=current_start
+    )
+    reviewed = _fraud_model_reviewed_performance(
+        db, start=current_start, end=now
+    )
+    prediction_drift_evaluated = (
+        current.sample_count >= 20 and previous.sample_count >= 20
+    )
+    mean_change = (
+        current.mean_model_score - previous.mean_model_score
+        if current.mean_model_score is not None
+        and previous.mean_model_score is not None
+        else None
+    )
+    rate_change = (
+        current.high_risk_rate - previous.high_risk_rate
+        if current.high_risk_rate is not None
+        and previous.high_risk_rate is not None
+        else None
+    )
+    drift_detected = (
+        abs(mean_change) >= 15 or abs(rate_change) >= 0.2
+        if prediction_drift_evaluated
+        and mean_change is not None
+        and rate_change is not None
+        else None
+    )
+    performance_evaluated = reviewed.sample_count >= 20
+    performance_degradation = (
+        reviewed.accuracy is not None and reviewed.accuracy < 0.7
+        if performance_evaluated
+        else None
+    )
+    _audit(
+        db,
+        "fraud_model.monitoring_viewed",
+        actor=admin,
+        resource_type="fraud_model",
+        metadata={
+            "window_days": window_days,
+            "current_samples": current.sample_count,
+            "reviewed_samples": reviewed.sample_count,
+        },
+    )
+    db.commit()
+    return FraudModelMonitoringResponse(
+        generated_at=now,
+        window_days=window_days,
+        current=current,
+        previous=previous,
+        mean_model_score_change=mean_change,
+        high_risk_rate_change=rate_change,
+        prediction_drift_evaluated=prediction_drift_evaluated,
+        prediction_drift_detected=drift_detected,
+        reviewed_performance=reviewed,
+        performance_alert_evaluated=performance_evaluated,
+        possible_performance_degradation=performance_degradation,
+    )
+
+
+@app.get(
+    "/admin/fraud-model/evaluation",
+    response_model=FraudModelEvaluationResponse,
+)
+def admin_fraud_model_evaluation(
+    window_days: int = Query(default=365, ge=1, le=3650),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+) -> FraudModelEvaluationResponse:
+    now = datetime.now(timezone.utc)
+    performance = _fraud_model_reviewed_performance(
+        db,
+        start=now - timedelta(days=window_days),
+        end=now,
+    )
+    evaluation_status = (
+        "preliminary" if performance.sample_count >= 20 else "insufficient_data"
+    )
+    _audit(
+        db,
+        "fraud_model.evaluation_viewed",
+        actor=admin,
+        resource_type="fraud_model",
+        metadata={
+            "window_days": window_days,
+            "reviewed_samples": performance.sample_count,
+            "evaluation_status": evaluation_status,
+        },
+    )
+    db.commit()
+    return FraudModelEvaluationResponse(
+        generated_at=now,
+        window_days=window_days,
+        evaluation_status=evaluation_status,
+        prediction_threshold=50,
+        data_source="admin_reviewed_transaction_outcomes",
+        independent_test_set=False,
+        performance=performance,
+        limitations=[
+            "This is not an independent holdout test set.",
+            "Admin-reviewed cases may be affected by which transactions were selected for review.",
+            "A preliminary evaluation requires at least 20 reviewed labels.",
+        ],
+    )
+
+
+@app.get(
+    "/admin/data-retention",
+    response_model=DataRetentionPolicyResponse,
+)
+def admin_data_retention_policy(
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+) -> DataRetentionPolicyResponse:
+    _audit(
+        db,
+        "data_retention.policy_viewed",
+        actor=admin,
+        resource_type="data_retention_policy",
+    )
+    db.commit()
+    return DataRetentionPolicyResponse(
+        evidence_retention_days=DATA_RETENTION_POLICY_DAYS["evidence"],
+        transaction_retention_days=DATA_RETENTION_POLICY_DAYS["transactions"],
+        security_audit_retention_days=DATA_RETENTION_POLICY_DAYS[
+            "security_audit_logs"
+        ],
+        cleanup_interval_hours=DATA_RETENTION_INTERVAL_SECONDS // 3600,
+    )

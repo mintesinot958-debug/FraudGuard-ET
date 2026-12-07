@@ -1,7 +1,15 @@
 import unittest
 from unittest.mock import patch
 
-from app.rule_engine import payment_rules, receipt_rules, sms_rules, classify
+from app.rule_engine import (
+    classify,
+    payment_rules,
+    qr_destination_rules,
+    receipt_rules,
+    recipient_rules,
+    sms_rules,
+    url_rules,
+)
 
 
 class RuleEngineTests(unittest.TestCase):
@@ -37,6 +45,51 @@ class RuleEngineTests(unittest.TestCase):
                                  entered_amount=450, actual_amount=500,
                                  required_missing=["transaction reference"])
         self.assertEqual(self.ids(findings), {"R15", "R16", "R17"})
+
+    def test_qr_destination_rules(self):
+        self.assertEqual(
+            qr_destination_rules(qr_data="https://pay.example.com/merchant",
+                                 expected_destination="https://pay.example.com/request"),
+            [],
+        )
+        findings = qr_destination_rules(
+            qr_data="http://192.168.1.10/pay",
+            expected_destination="https://official.example/pay",
+        )
+        self.assertTrue({"R18", "R19", "R21"}.issubset(self.ids(findings)))
+
+    def test_dedicated_url_rules_detect_deceptive_destinations(self):
+        with patch("app.rule_engine._TRUSTED_DOMAINS", frozenset({"bank.example"})):
+            findings = url_rules(
+                "Open https://bank.example.attacker.invalid/login and "
+                "https://user@192.0.2.1/login"
+            )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].rule_id, "R10")
+        self.assertEqual(findings[0].severity, "high")
+        self.assertIn("imitates configured trusted domain", findings[0].explanation)
+        self.assertIn("URL credentials", findings[0].explanation)
+
+    def test_multilingual_scam_and_credential_request_rules(self):
+        amharic = sms_rules(text="አካውንትዎ ታግዷል ኦቲፒ አስገባ", sender=None)
+        self.assertTrue({"R09", "R12"}.issubset(self.ids(amharic)))
+        oromo = sms_rules(text="ariifachiisaa maallaqa deebisi", sender=None)
+        self.assertIn("R09", self.ids(oromo))
+
+    def test_recipient_verification_distinguishes_match_mismatch_and_unavailable(self):
+        self.assertEqual(recipient_rules(expected=None, actual=None), ("not_requested", []))
+        status, findings = recipient_rules(
+            expected="Abebe Trading PLC",
+            actual="ABEBE Trading, P.L.C.",
+        )
+        self.assertEqual(status, "matched")
+        self.assertEqual(findings, [])
+        status, findings = recipient_rules(expected="Abebe Trading", actual="Other Shop")
+        self.assertEqual(status, "mismatch")
+        self.assertEqual(findings[0].severity, "high")
+        status, findings = recipient_rules(expected="Abebe Trading", actual=None)
+        self.assertEqual(status, "unable_to_verify")
+        self.assertEqual(findings[0].severity, "medium")
 
     def test_severity_points_and_classification(self):
         findings = payment_rules(provider=None, reference=None, amount=0,

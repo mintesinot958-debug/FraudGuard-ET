@@ -720,6 +720,34 @@ class _ApiProviderManagementScreenState
                           Icons.error_outline),
                     ]),
                     const SizedBox(height: 8),
+                    Text(
+                      'Provider health (recorded checks)',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    for (final health in
+                        (_stats['health'] as List<dynamic>? ?? const [])
+                            .whereType<Map<String, dynamic>>())
+                      Card(
+                        child: ListTile(
+                          leading: Icon(
+                            health['last_status'] == 'reachable'
+                                ? Icons.cloud_done_outlined
+                                : health['last_status'] == 'not_monitored'
+                                    ? Icons.help_outline
+                                    : Icons.cloud_off_outlined,
+                          ),
+                          title: Text(health['provider_name'].toString()),
+                          subtitle: Text(
+                            'Last: ${health['last_status']} • '
+                            '${health['last_response_time_ms'] ?? '—'} ms • '
+                            '20-check availability: '
+                            '${health['recent_availability_percent'] ?? '—'}% • '
+                            'Checks: ${health['checks_recorded']}',
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 8),
+                    const SizedBox(height: 8),
                     FilledButton.icon(
                         onPressed: () => _edit(),
                         icon: const Icon(Icons.add),

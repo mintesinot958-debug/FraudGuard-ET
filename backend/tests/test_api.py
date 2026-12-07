@@ -1,21 +1,39 @@
+import base64
 import os
 import smtplib
 import tempfile
 import unittest
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 _test_directory = tempfile.TemporaryDirectory()
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(_test_directory.name, 'test.db').as_posix()}"
+os.environ["UPLOADS_DIR"] = str(Path(_test_directory.name, "uploads"))
 os.environ["JWT_SECRET"] = "test-only-secret-with-more-than-32-characters"
 os.environ["ADMIN_EMAILS"] = "admin@example.com"
 
 from fastapi.testclient import TestClient
 
-from app.database import engine
+from sqlalchemy import select
+
+from app.database import SessionLocal, engine
 from app.main import app
+from app.models import (
+    APIProvider,
+    APIVerificationHistory,
+    ExpectedPayment,
+    EvidenceCustodyEvent,
+    EvidenceRecord,
+    FraudFeedbackTrainingSample,
+    SecurityAuditLog,
+    Transaction,
+    TransactionFeedback,
+    User,
+    UserDataRequest,
+)
 
 
 class ApiTests(unittest.TestCase):
@@ -200,9 +218,32 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(result.status_code, 201, result.text)
         self.assertEqual(result.json()["verification_status"], "verified")
         verify.assert_called_once()
+        with patch(
+            "app.main.test_provider_connection",
+            return_value=("reachable", 200, "Scheduled endpoint check responded."),
+        ):
+            from app.main import _run_provider_health_checks_once
+            _run_provider_health_checks_once()
         history = self.client.get("/admin/api-verifications?provider_id=" + str(provider["id"]), headers=admin_headers)
         self.assertEqual(history.status_code, 200, history.text)
         self.assertEqual(history.json()[0]["status"], "verified")
+        health = self.client.get(
+            f"/admin/api-provider-health?provider_id={provider['id']}",
+            headers=admin_headers,
+        )
+        self.assertEqual(health.status_code, 200, health.text)
+        self.assertEqual(len(health.json()), 3)
+        self.assertTrue(all(item["response_time_ms"] is not None for item in health.json()))
+        self.assertIn("scheduled", {item["check_type"] for item in health.json()})
+        health_stats = self.client.get(
+            "/admin/api-provider-stats",
+            headers=admin_headers,
+        ).json()["health"]
+        provider_health = next(
+            item for item in health_stats if item["provider_id"] == provider["id"]
+        )
+        self.assertEqual(provider_health["checks_recorded"], 3)
+        self.assertIsNotNone(provider_health["average_response_time_ms"])
 
     def test_bank_provider_defaults_are_independent_and_cheki_results_are_saved(self) -> None:
         from dataclasses import replace
@@ -536,6 +577,774 @@ class ApiTests(unittest.TestCase):
                     db.delete(config)
                 db.commit()
 
+    def test_verified_merchant_profiles_control_qr_destinations(self) -> None:
+        with patch("app.main.settings", SimpleNamespace(admin_emails=frozenset({"merchant-admin@example.com"}))):
+            admin_token = self.register("merchant-admin@example.com")
+        created = self.client.post(
+            "/admin/merchants",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "merchant_slug": "verified-market",
+                "merchant_name": "Verified Market",
+                "provider": "CBE",
+                "verified_destination": "https://pay.verified-market.example",
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        public = self.client.get("/merchants/verified")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(public.json()[0]["merchant_slug"], "verified-market")
+
+        updated = self.client.patch(
+            "/admin/merchants/verified-market",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"active": False},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["active"], False)
+        public_after_disable = self.client.get("/merchants/verified")
+        self.assertEqual(public_after_disable.json(), [])
+
+    def test_evidence_is_encrypted_owned_and_downloadable(self) -> None:
+        token = self.register("evidence-user@example.com")
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII="
+        )
+        uploaded = self.client.post(
+            "/transactions/evidence",
+            headers={"Authorization": f"Bearer {token}"},
+            files={"evidence": ("evidence.png", png, "image/png")},
+        )
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        evidence_url = uploaded.json()["evidence_url"]
+        filename = evidence_url.rsplit("/", 1)[1]
+        stored_path = Path(os.environ["UPLOADS_DIR"], "evidence", filename)
+        self.assertTrue(stored_path.exists())
+        self.assertFalse(stored_path.read_bytes().startswith(b"\x89PNG"))
+        downloaded = self.client.get(
+            evidence_url,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded.content, png)
+        custody = self.client.get(
+            evidence_url + "/custody",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(custody.status_code, 200, custody.text)
+        self.assertTrue(custody.json()["chain_valid"])
+        self.assertEqual(
+            [event["action"] for event in custody.json()["events"]],
+            ["uploaded", "downloaded"],
+        )
+
+        stored_path.write_bytes(stored_path.read_bytes() + b"tampered")
+        failed_download = self.client.get(
+            evidence_url,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(failed_download.status_code, 500)
+        failed_custody = self.client.get(
+            evidence_url + "/custody",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(
+            failed_custody.json()["events"][-1]["action"],
+            "integrity_check_failed",
+        )
+
+        other_token = self.register("other-evidence-user@example.com")
+        forbidden = self.client.get(
+            evidence_url,
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        self.assertEqual(forbidden.status_code, 404)
+
+    @patch("app.main.verify_with_cheki")
+    def test_receipt_verification_reports_local_manipulation_signals(self, verify) -> None:
+        from app.cheki import ChekiResult
+
+        verify.return_value = ChekiResult(
+            True, False, False, 500, {"provider_status": "paid"}, ["Confirmed."]
+        )
+        token = self.register("receipt-analysis@example.com")
+        headers = {"Authorization": f"Bearer {token}"}
+        metadata = b"Exif\x00\x00Software\x00Adobe Photoshop"
+        image = (
+            b"\xff\xd8\xff\xe1"
+            + len(metadata + b"\x00\x00").to_bytes(2, "big")
+            + metadata
+            + b"\xff\xda\x00\x02\x00\xff\xd9"
+            + b"extra"
+        )
+        uploaded = self.client.post(
+            "/transactions/evidence",
+            headers=headers,
+            files={"evidence": ("receipt.jpg", image, "image/jpeg")},
+        )
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+
+        verified = self.client.post(
+            "/transactions/verify",
+            headers=headers,
+            json={
+                "bank": "cbe",
+                "reference": "EDITED-RECEIPT-1",
+                "amount": 500,
+                "evidence_url": uploaded.json()["evidence_url"],
+            },
+        )
+
+        self.assertEqual(verified.status_code, 201, verified.text)
+        analysis = verified.json()["verification_details"][
+            "receipt_manipulation_analysis"
+        ]
+        self.assertEqual(analysis["status"], "review_recommended")
+        self.assertEqual(
+            analysis["signals"],
+            ["editing_software_metadata", "data_after_image_end"],
+        )
+
+    @patch("app.main.verify_with_cheki")
+    def test_recipient_verification_compares_provider_returned_name(self, verify) -> None:
+        from app.cheki import ChekiResult
+
+        verify.side_effect = [
+            ChekiResult(True, False, False, 500, {"receiverName": "ABEBE Trading PLC"}, ["Confirmed."], 200),
+            ChekiResult(True, False, False, 500, {"receiverName": "Other Shop"}, ["Confirmed."], 200),
+            ChekiResult(True, False, False, 500, {}, ["Confirmed."], 200),
+        ]
+        token = self.register("recipient-check@example.com")
+        headers = {"Authorization": f"Bearer {token}"}
+        matched = self.client.post(
+            "/transactions/verify",
+            headers=headers,
+            json={
+                "bank": "cbe",
+                "reference": "RECIPIENT-MATCH",
+                "expected_recipient": "Abebe Trading PLC",
+            },
+        )
+        mismatch = self.client.post(
+            "/transactions/verify",
+            headers=headers,
+            json={
+                "bank": "cbe",
+                "reference": "RECIPIENT-MISMATCH",
+                "expected_recipient": "Abebe Trading PLC",
+            },
+        )
+        unavailable = self.client.post(
+            "/transactions/verify",
+            headers=headers,
+            json={
+                "bank": "cbe",
+                "reference": "RECIPIENT-UNKNOWN",
+                "expected_recipient": "Abebe Trading PLC",
+            },
+        )
+        self.assertEqual(matched.json()["verification_details"]["recipient_verification"]["status"], "matched")
+        self.assertEqual(mismatch.json()["verification_details"]["recipient_verification"]["status"], "mismatch")
+        self.assertEqual(mismatch.json()["verification_details"]["verification_status"], "not_verified")
+        self.assertEqual(unavailable.json()["verification_details"]["recipient_verification"]["status"], "unable_to_verify")
+
+    def test_transaction_feedback_is_owned_deduplicated_and_reviewed(self) -> None:
+        with patch(
+            "app.main.settings",
+            SimpleNamespace(admin_emails=frozenset({"feedback-admin@example.com"})),
+        ):
+            admin_token = self.register("feedback-admin@example.com")
+        user_token = self.register("feedback-user@example.com")
+        other_token = self.register("feedback-other@example.com")
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        other_headers = {"Authorization": f"Bearer {other_token}"}
+        transaction = self.client.post(
+            "/transactions/score",
+            headers=user_headers,
+            json={
+                "amount": 500,
+                "hour": 12,
+                "account_age_days": 300,
+                "transactions_24h": 1,
+            },
+        )
+        self.assertEqual(transaction.status_code, 201, transaction.text)
+        transaction_id = transaction.json()["id"]
+        feedback = self.client.post(
+            f"/transactions/{transaction_id}/feedback",
+            headers=user_headers,
+            json={"feedback_type": "false_positive", "comment": "This was a normal transfer."},
+        )
+        self.assertEqual(feedback.status_code, 201, feedback.text)
+        feedback_id = feedback.json()["id"]
+        forbidden = self.client.get(
+            "/admin/transaction-feedback",
+            headers=user_headers,
+        )
+        self.assertEqual(forbidden.status_code, 403)
+        cross_user = self.client.post(
+            f"/transactions/{transaction_id}/feedback",
+            headers=other_headers,
+            json={"feedback_type": "missed_fraud"},
+        )
+        self.assertEqual(cross_user.status_code, 404)
+
+        updated = self.client.post(
+            f"/transactions/{transaction_id}/feedback",
+            headers=user_headers,
+            json={"feedback_type": "correct_result", "comment": "Reviewed again."},
+        )
+        self.assertEqual(updated.json()["id"], feedback_id)
+        self.assertEqual(updated.json()["feedback_type"], "correct_result")
+        pending = self.client.get(
+            "/admin/transaction-feedback?status=pending",
+            headers=admin_headers,
+        )
+        self.assertEqual(len(pending.json()), 1)
+        consent = self.client.put(
+            "/privacy/settings",
+            headers=user_headers,
+            json={"fraud_model_training_consent": True},
+        )
+        self.assertEqual(consent.status_code, 200, consent.text)
+        reviewed = self.client.patch(
+            f"/admin/transaction-feedback/{feedback_id}",
+            headers=admin_headers,
+            json={"status": "accepted", "review_note": "Feedback reviewed."},
+        )
+        self.assertEqual(reviewed.status_code, 200, reviewed.text)
+        self.assertEqual(reviewed.json()["reviewed_by"], self.client.get(
+            "/auth/me", headers=admin_headers
+        ).json()["id"])
+        with SessionLocal() as db:
+            samples = list(db.scalars(select(FraudFeedbackTrainingSample)))
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(
+            samples[0].label,
+            int(transaction.json()["risk_score"] >= 50),
+        )
+        revoked_consent = self.client.put(
+            "/privacy/settings",
+            headers=user_headers,
+            json={"fraud_model_training_consent": False},
+        )
+        self.assertEqual(revoked_consent.status_code, 200, revoked_consent.text)
+        with SessionLocal() as db:
+            samples = list(db.scalars(select(FraudFeedbackTrainingSample)))
+        self.assertEqual(samples, [])
+        accepted_without_consent = self.client.patch(
+            f"/admin/transaction-feedback/{feedback_id}",
+            headers=admin_headers,
+            json={"status": "accepted"},
+        )
+        self.assertEqual(accepted_without_consent.status_code, 200)
+        with SessionLocal() as db:
+            samples = list(db.scalars(select(FraudFeedbackTrainingSample)))
+        self.assertEqual(samples, [])
+        resubmitted = self.client.post(
+            f"/transactions/{transaction_id}/feedback",
+            headers=user_headers,
+            json={"feedback_type": "false_positive"},
+        )
+        self.assertEqual(resubmitted.status_code, 201, resubmitted.text)
+        with SessionLocal() as db:
+            samples = list(db.scalars(select(FraudFeedbackTrainingSample)))
+        self.assertEqual(samples, [])
+
+    def test_pending_verification_updates_create_private_notifications(self) -> None:
+        from app.main import _refresh_pending_transaction
+        from app.provider_connector import ConnectorResult
+
+        user_token = self.register("notification-user@example.com")
+        other_token = self.register("notification-other@example.com")
+        user_id = self.client.get(
+            "/auth/me",
+            headers={"Authorization": f"Bearer {user_token}"},
+        ).json()["id"]
+        with SessionLocal() as db:
+            provider = APIProvider(
+                slug="notification-provider",
+                name="Notification Provider",
+                provider_type="bank",
+                base_url="https://provider.example.invalid",
+                verification_endpoint="/verify",
+                active=True,
+                built_in=False,
+            )
+            db.add(provider)
+            db.flush()
+            transaction = Transaction(
+                user_id=user_id,
+                kind="receipt",
+                provider=provider.name,
+                reference="NOTIFY-123",
+                amount=100,
+                verification_status="pending",
+                risk_score=20,
+                model_score=10,
+                risk_level="medium",
+                action="step_up",
+                reasons=["The provider reports that verification is pending."],
+                verification_details={"provider_id": provider.id, "bank": "notify"},
+                review_status="Open",
+            )
+            db.add(transaction)
+            db.commit()
+            transaction_id = transaction.id
+
+        with (
+            patch(
+                "app.main.verify_provider_transaction",
+                return_value=ConnectorResult(
+                    "verified",
+                    200,
+                    100,
+                    {"provider_status": "completed"},
+                    "Provider confirmed the transaction.",
+                ),
+            ),
+            SessionLocal() as db,
+        ):
+            transaction = db.get(Transaction, transaction_id)
+            self.assertIsNotNone(transaction)
+            changed = _refresh_pending_transaction(
+                db,
+                transaction,
+                poll_interval_seconds=0,
+            )
+        self.assertTrue(changed)
+
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+        notifications = self.client.get("/notifications?unread_only=true", headers=user_headers)
+        self.assertEqual(notifications.status_code, 200, notifications.text)
+        self.assertEqual(len(notifications.json()), 1)
+        notification = notifications.json()[0]
+        self.assertEqual(notification["kind"], "verification_verified")
+        forbidden = self.client.patch(
+            f"/notifications/{notification['id']}/read",
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        self.assertEqual(forbidden.status_code, 404)
+        read = self.client.patch(
+            f"/notifications/{notification['id']}/read",
+            headers=user_headers,
+        )
+        self.assertEqual(read.status_code, 200, read.text)
+        self.assertIsNotNone(read.json()["read_at"])
+        self.assertEqual(
+            self.client.get("/notifications?unread_only=true", headers=user_headers).json(),
+            [],
+        )
+
+    def test_privacy_export_consent_and_reviewed_account_deletion(self) -> None:
+        from app.main import EVIDENCE_UPLOAD_DIR
+
+        with patch(
+            "app.main.settings",
+            SimpleNamespace(admin_emails=frozenset({"privacy-admin@example.com"})),
+        ):
+            admin_token = self.register("privacy-admin@example.com")
+        user_token = self.register("privacy-user@example.com")
+        other_token = self.register("privacy-other@example.com")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+        other_headers = {"Authorization": f"Bearer {other_token}"}
+        user_id = self.client.get("/auth/me", headers=user_headers).json()["id"]
+        transaction = self.client.post(
+            "/transactions/score",
+            headers=user_headers,
+            json={
+                "amount": 250,
+                "hour": 13,
+                "account_age_days": 400,
+                "transactions_24h": 1,
+            },
+        )
+        self.assertEqual(transaction.status_code, 201, transaction.text)
+        evidence_path = Path(EVIDENCE_UPLOAD_DIR, "privacy-test-evidence.enc")
+        evidence_path.write_bytes(b"encrypted-test-evidence")
+        with SessionLocal() as db:
+            evidence = EvidenceRecord(
+                user_id=user_id,
+                filename=evidence_path.name,
+                content_type="application/octet-stream",
+                sha256="a" * 64,
+                size_bytes=evidence_path.stat().st_size,
+            )
+            db.add(evidence)
+            db.flush()
+            db.add(
+                EvidenceCustodyEvent(
+                    evidence_id=evidence.id,
+                    actor_id=user_id,
+                    action="uploaded",
+                    content_sha256=evidence.sha256,
+                    previous_event_hash="0" * 64,
+                    event_hash="b" * 64,
+                )
+            )
+            evidence_id = evidence.id
+            db.commit()
+
+        privacy = self.client.get("/privacy/settings", headers=user_headers)
+        self.assertEqual(privacy.status_code, 200, privacy.text)
+        self.assertFalse(privacy.json()["fraud_model_training_consent"])
+        export = self.client.get("/privacy/data-export", headers=user_headers)
+        self.assertEqual(export.status_code, 200, export.text)
+        self.assertEqual(export.json()["account"]["email"], "privacy-user@example.com")
+        self.assertEqual(len(export.json()["transactions"]), 1)
+        self.assertNotIn("password_hash", export.text)
+
+        deletion = self.client.post(
+            "/privacy/deletion-requests",
+            headers=user_headers,
+            json={"reason": "Please delete my account and personal data."},
+        )
+        self.assertEqual(deletion.status_code, 201, deletion.text)
+        request_id = deletion.json()["id"]
+        duplicate = self.client.post(
+            "/privacy/deletion-requests",
+            headers=user_headers,
+            json={},
+        )
+        self.assertEqual(duplicate.status_code, 409)
+        forbidden = self.client.patch(
+            f"/admin/privacy/data-requests/{request_id}",
+            headers=other_headers,
+            json={"status": "completed"},
+        )
+        self.assertEqual(forbidden.status_code, 403)
+        reviewing = self.client.patch(
+            f"/admin/privacy/data-requests/{request_id}",
+            headers=admin_headers,
+            json={"status": "in_review", "review_note": "Identity confirmed."},
+        )
+        self.assertEqual(reviewing.status_code, 200, reviewing.text)
+        completed = self.client.patch(
+            f"/admin/privacy/data-requests/{request_id}",
+            headers=admin_headers,
+            json={"status": "completed", "review_note": "Data deleted."},
+        )
+        self.assertEqual(completed.status_code, 200, completed.text)
+        self.assertEqual(completed.json()["status"], "completed")
+        self.assertIsNone(completed.json()["requested_by_email"])
+        self.assertEqual(
+            self.client.get("/auth/me", headers=user_headers).status_code,
+            401,
+        )
+        with SessionLocal() as db:
+            self.assertIsNone(db.get(User, user_id))
+            self.assertIsNone(db.get(Transaction, transaction.json()["id"]))
+            request_record = db.get(UserDataRequest, request_id)
+        self.assertIsNotNone(request_record)
+        self.assertEqual(request_record.status, "completed")
+        self.assertIsNone(request_record.user_id)
+        self.assertFalse(evidence_path.exists())
+        with SessionLocal() as db:
+            self.assertIsNone(db.get(EvidenceRecord, evidence_id))
+
+    def test_incident_escalations_route_cases_to_admin_review(self) -> None:
+        with patch(
+            "app.main.settings",
+            SimpleNamespace(admin_emails=frozenset({"escalation-admin@example.com"})),
+        ):
+            admin_token = self.register("escalation-admin@example.com")
+        admin_id = self.client.get(
+            "/auth/me",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        ).json()["id"]
+        user_token = self.register("escalation-user@example.com")
+        other_token = self.register("escalation-other@example.com")
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+        transaction = self.client.post(
+            "/transactions/score",
+            headers=user_headers,
+            json={
+                "amount": 95000,
+                "hour": 2,
+                "account_age_days": 3,
+                "transactions_24h": 1,
+                "new_recipient": True,
+                "sim_changed": True,
+            },
+        )
+        self.assertEqual(transaction.status_code, 201, transaction.text)
+        transaction_id = transaction.json()["id"]
+        escalation = self.client.post(
+            f"/transactions/{transaction_id}/escalations",
+            headers=user_headers,
+            json={
+                "team": "fraud_review",
+                "reason": "The transfer looks unusual and requires manual review.",
+            },
+        )
+        self.assertEqual(escalation.status_code, 201, escalation.text)
+        self.assertEqual(escalation.json()["priority"], "critical")
+        self.assertEqual(escalation.json()["status"], "open")
+
+        other_escalations = self.client.get(
+            "/transactions/escalations",
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        self.assertEqual(other_escalations.json(), [])
+        forbidden = self.client.get("/admin/escalations", headers=user_headers)
+        self.assertEqual(forbidden.status_code, 403)
+
+        updated = self.client.patch(
+            f"/admin/escalations/{escalation.json()['id']}",
+            headers=admin_headers,
+            json={"status": "assigned", "admin_note": "Assigned for investigation."},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["assigned_admin_id"], admin_id)
+        assigned = self.client.get(
+            "/admin/escalations?status=assigned",
+            headers=admin_headers,
+        )
+        self.assertEqual(len(assigned.json()), 1)
+
+    def test_account_sessions_can_be_listed_and_revoked(self) -> None:
+        token = self.register("session-user@example.com")
+        sessions = self.client.get(
+            "/auth/sessions",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(sessions.status_code, 200, sessions.text)
+        self.assertEqual(len(sessions.json()), 1)
+        session_id = sessions.json()[0]["id"]
+        revoked = self.client.delete(
+            f"/auth/sessions/{session_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(revoked.status_code, 204)
+        self.assertEqual(
+            self.client.get(
+                "/auth/me",
+                headers={"Authorization": f"Bearer {token}"},
+            ).status_code,
+            401,
+        )
+
+    def test_security_audit_logs_record_auth_and_admin_actions(self) -> None:
+        with patch("app.main.settings", SimpleNamespace(admin_emails=frozenset({"audit-admin@example.com"}))):
+            admin_token = self.register("audit-admin@example.com")
+        bad_login = self.client.post(
+            "/auth/login",
+            json={"email": "audit-admin@example.com", "password": "wrong-password"},
+        )
+        self.assertEqual(bad_login.status_code, 401)
+        logs = self.client.get(
+            "/admin/security-audit-logs",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(logs.status_code, 200, logs.text)
+        actions = {item["action"] for item in logs.json()}
+        self.assertIn("auth.register", actions)
+        self.assertIn("auth.login_failed", actions)
+
+    def test_reviewed_fraud_intelligence_is_persistent_and_managed(self) -> None:
+        with patch("app.main.settings", SimpleNamespace(admin_emails=frozenset({"intel-admin@example.com"}))):
+            admin_token = self.register("intel-admin@example.com")
+        user_token = self.register("intel-user@example.com")
+        submitted = self.client.post(
+            "/community/reports",
+            headers={"Authorization": f"Bearer {user_token}"},
+            json={
+                "category": "phishing",
+                "title": "Suspicious payment support URL",
+                "description": "This reported link impersonated a bank payment service.",
+                "indicator": "https://example.invalid/payment",
+                "provider": "Example Bank",
+            },
+        )
+        self.assertEqual(submitted.status_code, 201, submitted.text)
+        publish = self.client.patch(
+            f"/community/reports/{submitted.json()['id']}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "published"},
+        )
+        self.assertEqual(publish.status_code, 404)
+
+        publish = self.client.patch(
+            f"/admin/community/reports/{submitted.json()['id']}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "published"},
+        )
+        self.assertEqual(publish.status_code, 200, publish.text)
+        intelligence = self.client.get(
+            "/admin/fraud-intelligence",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(intelligence.status_code, 200, intelligence.text)
+        indicator = next(
+            item
+            for item in intelligence.json()
+            if item["value"] == "https://example.invalid/payment"
+        )
+        self.assertEqual(indicator["indicator_type"], "url")
+        self.assertEqual(indicator["value"], "https://example.invalid/payment")
+        self.assertEqual(indicator["status"], "active")
+
+        retired = self.client.patch(
+            f"/admin/fraud-intelligence/{indicator['id']}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "retired"},
+        )
+        self.assertEqual(retired.status_code, 200, retired.text)
+        self.assertEqual(retired.json()["status"], "retired")
+        active = self.client.get(
+            "/admin/fraud-intelligence?status=active",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(active.status_code, 200, active.text)
+        self.assertNotIn(
+            "https://example.invalid/payment",
+            {item["value"] for item in active.json()},
+        )
+
+    def test_fraud_intelligence_federation_authenticates_and_deduplicates(self) -> None:
+        with patch(
+            "app.main.settings",
+            SimpleNamespace(admin_emails=frozenset({"federation-admin@example.com"})),
+        ):
+            admin_token = self.register("federation-admin@example.com")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        created_partner = self.client.post(
+            "/admin/intelligence-partners",
+            headers=admin_headers,
+            json={"name": "Trusted Wallet Network"},
+        )
+        self.assertEqual(created_partner.status_code, 201, created_partner.text)
+        partner_id = created_partner.json()["id"]
+        partner_key = created_partner.json()["api_key"]
+        self.assertTrue(partner_key)
+        self.assertNotIn(
+            partner_key,
+            str(
+                self.client.get(
+                    "/admin/intelligence-partners",
+                    headers=admin_headers,
+                ).json()
+            ),
+        )
+
+        local_indicator = self.client.post(
+            "/admin/fraud-intelligence",
+            headers=admin_headers,
+            json={
+                "indicator_type": "url",
+                "value": "https://federation.example.invalid/fraud",
+                "provider": "Example Wallet",
+                "category": "phishing",
+                "risk_level": "high",
+            },
+        )
+        self.assertEqual(local_indicator.status_code, 201, local_indicator.text)
+        unauthenticated = self.client.get("/federation/fraud-intelligence")
+        self.assertEqual(unauthenticated.status_code, 401)
+        partner_headers = {"X-FraudGuard-Partner-Key": partner_key}
+        exported = self.client.get(
+            "/federation/fraud-intelligence",
+            headers=partner_headers,
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
+        exported_indicator = next(
+            item
+            for item in exported.json()
+            if item["value"] == "https://federation.example.invalid/fraud"
+        )
+        self.assertEqual(
+            set(exported_indicator),
+            {
+                "source_indicator_id",
+                "indicator_type",
+                "value",
+                "provider",
+                "category",
+                "risk_level",
+                "status",
+                "expires_at",
+                "updated_at",
+            },
+        )
+
+        incoming = {
+            "source_indicator_id": "remote-123",
+            "indicator_type": "phone",
+            "value": "+251911000000",
+            "provider": "Remote Bank",
+            "category": "impersonation",
+            "risk_level": "high",
+            "status": "active",
+            "expires_at": None,
+            "updated_at": "2026-12-07T10:00:00Z",
+        }
+        imported = self.client.post(
+            "/federation/fraud-intelligence",
+            headers=partner_headers,
+            json={"indicators": [incoming]},
+        )
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(imported.json(), {"received": 1, "created": 1, "updated": 0})
+        incoming["status"] = "retired"
+        incoming["value"] = "+251911000001"
+        updated = self.client.post(
+            "/federation/fraud-intelligence",
+            headers=partner_headers,
+            json={"indicators": [incoming]},
+        )
+        self.assertEqual(updated.json(), {"received": 1, "created": 0, "updated": 1})
+        shared = self.client.get(
+            "/admin/shared-fraud-intelligence?status=retired",
+            headers=admin_headers,
+        )
+        self.assertEqual(shared.status_code, 200, shared.text)
+        self.assertTrue(
+            any(item["source_indicator_id"] == "remote-123" for item in shared.json())
+        )
+
+        revoked = self.client.patch(
+            f"/admin/intelligence-partners/{partner_id}",
+            headers=admin_headers,
+            json={"active": False},
+        )
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        rejected = self.client.get(
+            "/federation/fraud-intelligence",
+            headers=partner_headers,
+        )
+        self.assertEqual(rejected.status_code, 401)
+
+    @patch("app.main.verify_with_cheki")
+    def test_verification_result_exposes_source_time_and_evidence_confidence(self, verify) -> None:
+        from app.cheki import ChekiResult
+
+        verify.return_value = ChekiResult(
+            True,
+            False,
+            False,
+            500,
+            {"provider_status": "paid", "provider_reference": "CONF-1"},
+            ["Provider confirmed."],
+            response_status=200,
+        )
+        token = self.register("verification-source@example.com")
+        response = self.client.post(
+            "/transactions/verify",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"bank": "cbe", "reference": "CONF-1", "amount": 500},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        details = response.json()["verification_details"]
+        self.assertTrue(details["source"]["provider"])
+        self.assertEqual(details["source"]["response_status"], 200)
+        self.assertTrue(details["checked_at"])
+        self.assertEqual(details["confidence"]["score"], 95)
+        self.assertFalse(details["confidence"]["is_probability"])
+
     @patch("app.main.verify_with_cheki")
     def test_parsed_cheki_receipt_is_not_marked_verified(self, verify) -> None:
         from app.cheki import ChekiResult
@@ -742,6 +1551,268 @@ class ApiTests(unittest.TestCase):
             "/admin/alerts", headers={"Authorization": f"Bearer {token}"}
         )
         self.assertEqual(response.status_code, 403)
+
+    def test_fraud_model_monitoring_reports_window_and_review_metrics(self) -> None:
+        user_token = self.register("model-monitor-user@example.com")
+        with patch(
+            "app.main.settings",
+            SimpleNamespace(
+                admin_emails=frozenset({"model-monitor-admin@example.com"})
+            ),
+        ):
+            admin_token = self.register("model-monitor-admin@example.com")
+
+        forbidden = self.client.get(
+            "/admin/fraud-model/monitoring",
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+        self.assertEqual(forbidden.status_code, 403)
+        evaluation_forbidden = self.client.get(
+            "/admin/fraud-model/evaluation",
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+        self.assertEqual(evaluation_forbidden.status_code, 403)
+
+        now = datetime.now(timezone.utc)
+        with SessionLocal() as db:
+            admin_user = db.scalar(
+                select(User).where(User.email == "model-monitor-admin@example.com")
+            )
+            self.assertIsNotNone(admin_user)
+            for index in range(20):
+                is_fraud = index < 10
+                db.add(
+                    Transaction(
+                        user_id=admin_user.id,
+                        kind="transfer",
+                        amount=100,
+                        verification_status="not_applicable",
+                        risk_score=80 if is_fraud else 10,
+                        model_score=90 if is_fraud else 10,
+                        risk_level="high" if is_fraud else "low",
+                        action="hold" if is_fraud else "allow",
+                        reasons=[],
+                        review_status="Confirmed Fraud"
+                        if is_fraud
+                        else "False Positive",
+                        created_at=now - timedelta(minutes=index + 1),
+                    )
+                )
+            for index in range(20):
+                db.add(
+                    Transaction(
+                        user_id=admin_user.id,
+                        kind="transfer",
+                        amount=100,
+                        verification_status="not_applicable",
+                        risk_score=10,
+                        model_score=10,
+                        risk_level="low",
+                        action="allow",
+                        reasons=[],
+                        review_status="Open",
+                        created_at=now
+                        - timedelta(days=7, minutes=index + 1),
+                    )
+                )
+            db.commit()
+
+        response = self.client.get(
+            "/admin/fraud-model/monitoring?window_days=7",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        report = response.json()
+        self.assertGreaterEqual(report["current"]["sample_count"], 20)
+        self.assertGreaterEqual(report["previous"]["sample_count"], 20)
+        self.assertTrue(report["prediction_drift_evaluated"])
+        performance = report["reviewed_performance"]
+        self.assertGreaterEqual(performance["sample_count"], 20)
+        self.assertEqual(
+            performance["sample_count"],
+            performance["true_positives"]
+            + performance["false_positives"]
+            + performance["true_negatives"]
+            + performance["false_negatives"],
+        )
+        self.assertTrue(report["performance_alert_evaluated"])
+
+        evaluation = self.client.get(
+            "/admin/fraud-model/evaluation?window_days=7",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(evaluation.status_code, 200, evaluation.text)
+        evaluation_report = evaluation.json()
+        self.assertEqual(evaluation_report["evaluation_status"], "preliminary")
+        self.assertEqual(
+            evaluation_report["data_source"],
+            "admin_reviewed_transaction_outcomes",
+        )
+        self.assertFalse(evaluation_report["independent_test_set"])
+        self.assertGreaterEqual(
+            evaluation_report["performance"]["sample_count"], 20
+        )
+
+    def test_retention_policy_and_expired_record_cleanup(self) -> None:
+        user_token = self.register("retention-user@example.com")
+        with patch(
+            "app.main.settings",
+            SimpleNamespace(
+                admin_emails=frozenset({"retention-admin@example.com"})
+            ),
+        ):
+            admin_token = self.register("retention-admin@example.com")
+
+        forbidden = self.client.get(
+            "/admin/data-retention",
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+        self.assertEqual(forbidden.status_code, 403)
+        policy = self.client.get(
+            "/admin/data-retention",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        self.assertEqual(policy.status_code, 200, policy.text)
+        self.assertEqual(
+            policy.json(),
+            {
+                "evidence_retention_days": 365,
+                "transaction_retention_days": 365,
+                "security_audit_retention_days": 30,
+                "cleanup_interval_hours": 24,
+            },
+        )
+
+        now = datetime.now(timezone.utc)
+        evidence_filename = "expired-retention-test.enc"
+        evidence_path = Path(
+            os.environ["UPLOADS_DIR"], "evidence", evidence_filename
+        )
+        evidence_path.write_bytes(b"encrypted evidence")
+        with SessionLocal() as db:
+            user = db.scalar(
+                select(User).where(User.email == "retention-user@example.com")
+            )
+            self.assertIsNotNone(user)
+            expired_transaction = Transaction(
+                user_id=user.id,
+                kind="receipt",
+                amount=100,
+                verification_status="verified",
+                risk_score=5,
+                model_score=5,
+                risk_level="low",
+                action="allow",
+                reasons=[],
+                created_at=now - timedelta(days=366),
+            )
+            recent_transaction = Transaction(
+                user_id=user.id,
+                kind="receipt",
+                amount=100,
+                verification_status="verified",
+                risk_score=5,
+                model_score=5,
+                risk_level="low",
+                action="allow",
+                reasons=[],
+                created_at=now - timedelta(days=364),
+            )
+            db.add_all([expired_transaction, recent_transaction])
+            db.flush()
+            feedback = TransactionFeedback(
+                transaction_id=expired_transaction.id,
+                user_id=user.id,
+                feedback_type="correct_result",
+            )
+            evidence = EvidenceRecord(
+                user_id=user.id,
+                filename=evidence_filename,
+                content_type="image/png",
+                sha256="a" * 64,
+                size_bytes=18,
+                created_at=now - timedelta(days=366),
+            )
+            db.add_all([feedback, evidence])
+            db.flush()
+            training_sample = FraudFeedbackTrainingSample(
+                feedback_id=feedback.id,
+                transaction_id=expired_transaction.id,
+                features=[0.0, 0.1],
+                label=0,
+                reviewed_by=user.id,
+            )
+            custody_event = EvidenceCustodyEvent(
+                evidence_id=evidence.id,
+                actor_id=user.id,
+                action="uploaded",
+                content_sha256=evidence.sha256,
+                previous_event_hash="0" * 64,
+                event_hash="b" * 64,
+            )
+            old_audit = SecurityAuditLog(
+                actor_id=user.id,
+                actor_email=user.email,
+                action="retention.test",
+                created_at=now - timedelta(days=31),
+            )
+            old_provider_verification = APIVerificationHistory(
+                provider_name="CBE",
+                bank_slug="cbe",
+                transaction_reference="expired-verification",
+                status="verified",
+                user_id=user.id,
+                requested_at=now - timedelta(days=366),
+            )
+            old_expected_payment = ExpectedPayment(
+                user_id=user.id,
+                provider="cbe",
+                expected_amount=100,
+                reference="expired-payment",
+                description="Expired test payment",
+                created_at=now - timedelta(days=366),
+            )
+            db.add_all(
+                [
+                    training_sample,
+                    custody_event,
+                    old_audit,
+                    old_provider_verification,
+                    old_expected_payment,
+                ]
+            )
+            db.commit()
+            expired_transaction_id = expired_transaction.id
+            recent_transaction_id = recent_transaction.id
+            evidence_id = evidence.id
+            feedback_id = feedback.id
+            training_sample_id = training_sample.id
+            audit_id = old_audit.id
+            provider_verification_id = old_provider_verification.id
+            expected_payment_id = old_expected_payment.id
+
+        from app.main import _run_data_retention_once
+
+        deleted = _run_data_retention_once()
+        self.assertGreaterEqual(deleted["transactions_deleted"], 1)
+        self.assertGreaterEqual(deleted["evidence_records_deleted"], 1)
+        self.assertGreaterEqual(deleted["security_audit_logs_deleted"], 1)
+        self.assertGreaterEqual(
+            deleted["provider_verification_records_deleted"], 1
+        )
+        self.assertGreaterEqual(deleted["expected_payments_deleted"], 1)
+        self.assertFalse(evidence_path.exists())
+        with SessionLocal() as db:
+            self.assertIsNone(db.get(Transaction, expired_transaction_id))
+            self.assertIsNotNone(db.get(Transaction, recent_transaction_id))
+            self.assertIsNone(db.get(EvidenceRecord, evidence_id))
+            self.assertIsNone(db.get(TransactionFeedback, feedback_id))
+            self.assertIsNone(db.get(FraudFeedbackTrainingSample, training_sample_id))
+            self.assertIsNone(db.get(SecurityAuditLog, audit_id))
+            self.assertIsNone(
+                db.get(APIVerificationHistory, provider_verification_id)
+            )
+            self.assertIsNone(db.get(ExpectedPayment, expected_payment_id))
 
     def test_community_reports_require_moderation_before_publication(self) -> None:
         user_token = self.register("reporter@example.com")

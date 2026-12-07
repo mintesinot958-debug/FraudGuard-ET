@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../l10n.dart';
@@ -6,6 +8,7 @@ import '../services/backend_api.dart';
 import '../widgets/risk_flag.dart';
 import 'reconciliation_screen.dart';
 import 'offline_safety_screen.dart';
+import 'privacy_settings_screen.dart';
 import 'transaction_history_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -33,12 +36,35 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   late Future<List<Map<String, dynamic>>> _history;
   late Future<List<Map<String, dynamic>>> _users;
+  late Future<List<Map<String, dynamic>>> _escalations;
+  late Future<List<Map<String, dynamic>>> _feedback;
+  late Future<List<Map<String, dynamic>>> _notifications;
+  late Future<List<Map<String, dynamic>>> _privacyRequests;
+  late Future<Map<String, dynamic>> _modelMonitoring;
+  late Future<Map<String, dynamic>> _modelEvaluation;
+  late Future<Map<String, dynamic>> _retentionPolicy;
+  Timer? _notificationRefreshTimer;
 
   @override
   void initState() {
     super.initState();
     _history = _load();
     _users = _loadUsers();
+    _escalations = _loadEscalations();
+    _feedback = _loadFeedback();
+    _notifications = _loadNotifications();
+    _privacyRequests = _loadPrivacyRequests();
+    _modelMonitoring = _loadModelMonitoring();
+    _modelEvaluation = _loadModelEvaluation();
+    _retentionPolicy = _loadRetentionPolicy();
+    _notificationRefreshTimer = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) {
+        if (mounted) {
+          setState(() => _notifications = _loadNotifications());
+        }
+      },
+    );
   }
 
   Future<List<Map<String, dynamic>>> _load() => BackendApi.instance.history(
@@ -49,15 +75,425 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ? BackendApi.instance.listUsers()
       : Future.value(const <Map<String, dynamic>>[]);
 
+  Future<List<Map<String, dynamic>>> _loadEscalations() =>
+      AuthStore.instance.isAdmin
+          ? BackendApi.instance.incidentEscalations(admin: true)
+          : Future.value(const <Map<String, dynamic>>[]);
+
+  Future<List<Map<String, dynamic>>> _loadFeedback() => AuthStore
+          .instance.isAdmin
+      ? BackendApi.instance.transactionFeedback(admin: true, status: 'pending')
+      : Future.value(const <Map<String, dynamic>>[]);
+
+  Future<List<Map<String, dynamic>>> _loadNotifications() =>
+      BackendApi.instance.notifications();
+
+  Future<List<Map<String, dynamic>>> _loadPrivacyRequests() =>
+      AuthStore.instance.isAdmin
+          ? BackendApi.instance.adminDataRequests()
+          : Future.value(const <Map<String, dynamic>>[]);
+
+  Future<Map<String, dynamic>> _loadModelMonitoring() =>
+      AuthStore.instance.isAdmin
+          ? BackendApi.instance.fraudModelMonitoring()
+          : Future.value(const <String, dynamic>{});
+
+  Future<Map<String, dynamic>> _loadModelEvaluation() =>
+      AuthStore.instance.isAdmin
+          ? BackendApi.instance.fraudModelEvaluation()
+          : Future.value(const <String, dynamic>{});
+
+  Future<Map<String, dynamic>> _loadRetentionPolicy() =>
+      AuthStore.instance.isAdmin
+          ? BackendApi.instance.dataRetentionPolicy()
+          : Future.value(const <String, dynamic>{});
+
+  @override
+  void dispose() {
+    _notificationRefreshTimer?.cancel();
+    super.dispose();
+  }
+
   Future<void> _refresh() async {
     setState(() {
       _history = _load();
       _users = _loadUsers();
+      _escalations = _loadEscalations();
+      _feedback = _loadFeedback();
+      _notifications = _loadNotifications();
+      _privacyRequests = _loadPrivacyRequests();
+      _modelMonitoring = _loadModelMonitoring();
+      _modelEvaluation = _loadModelEvaluation();
+      _retentionPolicy = _loadRetentionPolicy();
     });
     try {
-      await Future.wait([_history, _users]);
+      await Future.wait([
+        _history,
+        _users,
+        _escalations,
+        _feedback,
+        _notifications,
+        _privacyRequests,
+        _modelMonitoring,
+        _modelEvaluation,
+        _retentionPolicy,
+      ]);
     } catch (_) {
       // The FutureBuilders show their own errors and retry buttons.
+    }
+  }
+
+  Future<void> _reviewPrivacyRequest(
+      Map<String, dynamic> item, String status) async {
+    if (status == 'completed') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(L.t('privacy_complete_deletion')),
+          content: Text(L.t('privacy_confirm_completion')),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: Text(L.t('cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(L.t('privacy_complete_deletion')),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    try {
+      await BackendApi.instance.reviewDataRequest(
+        id: (item['id'] as num).toInt(),
+        status: status,
+      );
+      if (mounted) setState(() => _privacyRequests = _loadPrivacyRequests());
+    } on ApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+      }
+    }
+  }
+
+  Future<void> _markNotificationRead(int id) async {
+    try {
+      await BackendApi.instance.markNotificationRead(id);
+      if (mounted) setState(() => _notifications = _loadNotifications());
+    } on ApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+      }
+    }
+  }
+
+  String _notificationMessage(String kind) => switch (kind) {
+        'verification_verified' => L.t('notification_verified'),
+        'verification_not_verified' => L.t('notification_not_verified'),
+        'verification_unable_to_verify' => L.t('notification_unable_to_verify'),
+        _ => L.t('notification_title'),
+      };
+
+  String _monitoringPercent(Object? value) => value is num
+      ? '${(value * 100).toStringAsFixed(1)}%'
+      : L.t('monitoring_unavailable');
+
+  String _monitoringScore(Object? value) =>
+      value is num ? value.toStringAsFixed(1) : L.t('monitoring_unavailable');
+
+  Widget _buildModelMonitoring() {
+    return Card(
+      child: ExpansionTile(
+        leading: const Icon(Icons.monitor_heart_outlined),
+        title: Text(L.t('model_monitoring_title')),
+        subtitle: Text(L.t('model_monitoring_subtitle')),
+        children: [
+          FutureBuilder<Map<String, dynamic>>(
+            future: _modelMonitoring,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return ListTile(
+                  title: Text(L.t('admin_load_fail')),
+                  trailing: IconButton(
+                    tooltip: L.t('retry'),
+                    onPressed: () => setState(
+                        () => _modelMonitoring = _loadModelMonitoring()),
+                    icon: const Icon(Icons.refresh),
+                  ),
+                );
+              }
+              if (!snapshot.hasData) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: LinearProgressIndicator(),
+                );
+              }
+
+              final report = snapshot.data!;
+              final current = report['current'] as Map<String, dynamic>;
+              final previous = report['previous'] as Map<String, dynamic>;
+              final performance =
+                  report['reviewed_performance'] as Map<String, dynamic>;
+              final driftEvaluated =
+                  report['prediction_drift_evaluated'] == true;
+              final performanceEvaluated =
+                  report['performance_alert_evaluated'] == true;
+              return Column(
+                children: [
+                  ListTile(
+                    title: Text(L.t('monitoring_samples')),
+                    subtitle: Text(
+                      '${current['sample_count']} • ${L.t('monitoring_previous')}: '
+                      '${previous['sample_count']}',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('monitoring_mean_score')),
+                    subtitle: Text(
+                      '${_monitoringScore(current['mean_model_score'])} • '
+                      '${L.t('monitoring_change')}: '
+                      '${_monitoringScore(report['mean_model_score_change'])}',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('monitoring_high_risk_rate')),
+                    subtitle: Text(
+                      '${_monitoringPercent(current['high_risk_rate'])} • '
+                      '${L.t('monitoring_change')}: '
+                      '${_monitoringPercent(report['high_risk_rate_change'])}',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('monitoring_prediction_drift')),
+                    subtitle: Text(
+                      !driftEvaluated
+                          ? L.t('monitoring_insufficient_data')
+                          : report['prediction_drift_detected'] == true
+                              ? L.t('monitoring_drift_detected')
+                              : L.t('monitoring_no_drift'),
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('monitoring_reviewed_performance')),
+                    subtitle: Text(
+                      '${performance['sample_count']} • '
+                      '${L.t('monitoring_accuracy')}: '
+                      '${_monitoringPercent(performance['accuracy'])}\n'
+                      '${L.t('monitoring_precision')}: '
+                      '${_monitoringPercent(performance['precision'])} • '
+                      '${L.t('monitoring_recall')}: '
+                      '${_monitoringPercent(performance['recall'])} • '
+                      'F1: ${_monitoringPercent(performance['f1_score'])}',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('monitoring_performance_alert')),
+                    subtitle: Text(
+                      !performanceEvaluated
+                          ? L.t('monitoring_insufficient_data')
+                          : report['possible_performance_degradation'] == true
+                              ? L.t('monitoring_degradation')
+                              : L.t('monitoring_no_degradation'),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: Text(
+                      L.t('monitoring_threshold_note'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildModelEvaluation() {
+    return Card(
+      child: ExpansionTile(
+        leading: const Icon(Icons.fact_check_outlined),
+        title: Text(L.t('model_evaluation_title')),
+        subtitle: Text(L.t('model_evaluation_subtitle')),
+        children: [
+          FutureBuilder<Map<String, dynamic>>(
+            future: _modelEvaluation,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return ListTile(
+                  title: Text(L.t('admin_load_fail')),
+                  trailing: IconButton(
+                    tooltip: L.t('retry'),
+                    onPressed: () => setState(
+                        () => _modelEvaluation = _loadModelEvaluation()),
+                    icon: const Icon(Icons.refresh),
+                  ),
+                );
+              }
+              if (!snapshot.hasData) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: LinearProgressIndicator(),
+                );
+              }
+
+              final report = snapshot.data!;
+              final performance = report['performance'] as Map<String, dynamic>;
+              final enoughData = report['evaluation_status'] == 'preliminary';
+              return Column(
+                children: [
+                  ListTile(
+                    title: Text(L.t('model_evaluation_sample_count')),
+                    subtitle: Text(
+                      '${performance['sample_count']} • '
+                      '${L.t(enoughData ? 'model_evaluation_preliminary' : 'model_evaluation_insufficient')}',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(
+                      '${L.t('monitoring_accuracy')} / '
+                      '${L.t('monitoring_precision')} / '
+                      '${L.t('monitoring_recall')} / F1',
+                    ),
+                    subtitle: Text(
+                      '${_monitoringPercent(performance['accuracy'])} / '
+                      '${_monitoringPercent(performance['precision'])} / '
+                      '${_monitoringPercent(performance['recall'])} / '
+                      '${_monitoringPercent(performance['f1_score'])}',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('model_evaluation_threshold')),
+                    subtitle: Text('≥ ${report['prediction_threshold']}'),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: Text(
+                      L.t('model_evaluation_limitation'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDataRetentionPolicy() {
+    return Card(
+      child: ExpansionTile(
+        leading: const Icon(Icons.policy_outlined),
+        title: Text(L.t('retention_title')),
+        subtitle: Text(L.t('retention_subtitle')),
+        children: [
+          FutureBuilder<Map<String, dynamic>>(
+            future: _retentionPolicy,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return ListTile(
+                  title: Text(L.t('admin_load_fail')),
+                  trailing: IconButton(
+                    tooltip: L.t('retry'),
+                    onPressed: () => setState(
+                        () => _retentionPolicy = _loadRetentionPolicy()),
+                    icon: const Icon(Icons.refresh),
+                  ),
+                );
+              }
+              if (!snapshot.hasData) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: LinearProgressIndicator(),
+                );
+              }
+
+              final policy = snapshot.data!;
+              return Column(
+                children: [
+                  ListTile(
+                    title: Text(L.t('retention_evidence')),
+                    trailing: Text(
+                      '${policy['evidence_retention_days']} days',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('retention_transactions')),
+                    trailing: Text(
+                      '${policy['transaction_retention_days']} days',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('retention_audit_logs')),
+                    trailing: Text(
+                      '${policy['security_audit_retention_days']} days',
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(L.t('retention_cleanup_interval')),
+                    trailing: Text(
+                      '${policy['cleanup_interval_hours']} hours',
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _notificationDate(dynamic value) {
+    final date = DateTime.tryParse(value?.toString() ?? '');
+    return date == null
+        ? ''
+        : DateFormat.yMMMd().add_jm().format(date.toLocal());
+  }
+
+  Future<void> _reviewFeedback(Map<String, dynamic> item, String status) async {
+    try {
+      await BackendApi.instance.reviewTransactionFeedback(
+        id: (item['id'] as num).toInt(),
+        status: status,
+      );
+      if (mounted) setState(() => _feedback = _loadFeedback());
+    } on ApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+      }
+    }
+  }
+
+  Future<void> _updateEscalation(
+      Map<String, dynamic> item, String status) async {
+    try {
+      await BackendApi.instance.updateIncidentEscalation(
+        id: (item['id'] as num).toInt(),
+        status: status,
+      );
+      if (mounted) {
+        setState(() => _escalations = _loadEscalations());
+      }
+    } on ApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+      }
     }
   }
 
@@ -142,6 +578,87 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ?.copyWith(fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 16),
+              Card(
+                child: ExpansionTile(
+                  leading: const Icon(Icons.notifications_active_outlined),
+                  title: Text(L.t('notifications')),
+                  children: [
+                    FutureBuilder<List<Map<String, dynamic>>>(
+                      future: _notifications,
+                      builder: (context, notificationSnapshot) {
+                        if (notificationSnapshot.hasError) {
+                          return ListTile(
+                            title: Text(L.t('admin_load_fail')),
+                            trailing: IconButton(
+                              tooltip: L.t('retry'),
+                              onPressed: () => setState(
+                                  () => _notifications = _loadNotifications()),
+                              icon: const Icon(Icons.refresh),
+                            ),
+                          );
+                        }
+                        if (!notificationSnapshot.hasData) {
+                          return const Padding(
+                            padding: EdgeInsets.all(16),
+                            child: LinearProgressIndicator(),
+                          );
+                        }
+                        final notifications = notificationSnapshot.data!;
+                        if (notifications.isEmpty) {
+                          return ListTile(
+                            title: Text(L.t('no_notifications')),
+                          );
+                        }
+                        return Column(
+                          children: [
+                            for (final notification in notifications)
+                              ListTile(
+                                leading: Icon(
+                                  notification['read_at'] == null
+                                      ? Icons.mark_email_unread_outlined
+                                      : Icons.mark_email_read_outlined,
+                                ),
+                                title: Text(L.t('notification_title')),
+                                subtitle: Text(
+                                  '${_notificationMessage(notification['kind'].toString())}\n'
+                                  '#${notification['transaction_id']} • '
+                                  '${_notificationDate(notification['created_at'])}',
+                                ),
+                                trailing: notification['read_at'] == null
+                                    ? IconButton(
+                                        tooltip: L.t('notification_mark_read'),
+                                        onPressed: () => _markNotificationRead(
+                                          (notification['id'] as num).toInt(),
+                                        ),
+                                        icon: const Icon(Icons.done),
+                                      )
+                                    : null,
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              if (isAdmin) ...[
+                _buildModelMonitoring(),
+                _buildModelEvaluation(),
+                _buildDataRetentionPolicy(),
+              ],
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.privacy_tip_outlined),
+                  title: Text(L.t('privacy_title')),
+                  subtitle: Text(L.t('privacy_subtitle')),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const PrivacySettingsScreen(),
+                    ),
+                  ),
+                ),
+              ),
               if (isAdmin) ...[
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -234,6 +751,226 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ),
               ),
+              if (isAdmin)
+                Card(
+                  child: ExpansionTile(
+                    title: const Text('Incident escalations'),
+                    subtitle: const Text('Review and assign high-risk cases'),
+                    children: [
+                      FutureBuilder<List<Map<String, dynamic>>>(
+                        future: _escalations,
+                        builder: (context, escalationSnapshot) {
+                          if (escalationSnapshot.hasError) {
+                            return ListTile(
+                              title: const Text('Could not load escalations'),
+                              trailing: IconButton(
+                                tooltip: L.t('retry'),
+                                onPressed: () => setState(
+                                    () => _escalations = _loadEscalations()),
+                                icon: const Icon(Icons.refresh),
+                              ),
+                            );
+                          }
+                          if (!escalationSnapshot.hasData) {
+                            return const Padding(
+                              padding: EdgeInsets.all(16),
+                              child: LinearProgressIndicator(),
+                            );
+                          }
+                          final escalations = escalationSnapshot.data!;
+                          if (escalations.isEmpty) {
+                            return const ListTile(
+                              title: Text('No escalated cases'),
+                            );
+                          }
+                          return Column(
+                            children: [
+                              for (final escalation in escalations)
+                                ListTile(
+                                  title: Text(
+                                    'Case #${escalation['transaction_id']} • ${escalation['priority']}',
+                                  ),
+                                  subtitle: Text(
+                                    '${escalation['team']} • ${escalation['status']}\n${escalation['reason']}',
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  trailing: PopupMenuButton<String>(
+                                    onSelected: (status) =>
+                                        _updateEscalation(escalation, status),
+                                    itemBuilder: (context) => const [
+                                      PopupMenuItem(
+                                        value: 'assigned',
+                                        child: Text('Assign to me'),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'investigating',
+                                        child: Text('Investigating'),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'resolved',
+                                        child: Text('Resolve'),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'rejected',
+                                        child: Text('Reject'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              if (isAdmin)
+                Card(
+                  child: ExpansionTile(
+                    title: const Text('Detection feedback'),
+                    subtitle: const Text('Review reports of incorrect results'),
+                    children: [
+                      FutureBuilder<List<Map<String, dynamic>>>(
+                        future: _feedback,
+                        builder: (context, feedbackSnapshot) {
+                          if (feedbackSnapshot.hasError) {
+                            return ListTile(
+                              title: const Text('Could not load feedback'),
+                              trailing: IconButton(
+                                tooltip: L.t('retry'),
+                                onPressed: () =>
+                                    setState(() => _feedback = _loadFeedback()),
+                                icon: const Icon(Icons.refresh),
+                              ),
+                            );
+                          }
+                          if (!feedbackSnapshot.hasData) {
+                            return const Padding(
+                              padding: EdgeInsets.all(16),
+                              child: LinearProgressIndicator(),
+                            );
+                          }
+                          final feedbackItems = feedbackSnapshot.data!;
+                          if (feedbackItems.isEmpty) {
+                            return const ListTile(
+                              title: Text('No pending feedback'),
+                            );
+                          }
+                          return Column(
+                            children: [
+                              for (final feedback in feedbackItems)
+                                ListTile(
+                                  title: Text(
+                                    'Transaction #${feedback['transaction_id']} • ${feedback['feedback_type']}',
+                                  ),
+                                  subtitle: Text(
+                                    feedback['comment']?.toString() ??
+                                        'No additional details',
+                                  ),
+                                  trailing: PopupMenuButton<String>(
+                                    onSelected: (status) =>
+                                        _reviewFeedback(feedback, status),
+                                    itemBuilder: (context) => const [
+                                      PopupMenuItem(
+                                        value: 'accepted',
+                                        child: Text('Accept'),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'needs_info',
+                                        child: Text('Needs information'),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'rejected',
+                                        child: Text('Reject'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              if (isAdmin)
+                Card(
+                  child: ExpansionTile(
+                    title: Text(L.t('privacy_deletion_queue')),
+                    subtitle: Text(L.t('privacy_deletion_queue_subtitle')),
+                    children: [
+                      FutureBuilder<List<Map<String, dynamic>>>(
+                        future: _privacyRequests,
+                        builder: (context, requestSnapshot) {
+                          if (requestSnapshot.hasError) {
+                            return ListTile(
+                              title: Text(L.t('admin_load_fail')),
+                              trailing: IconButton(
+                                tooltip: L.t('retry'),
+                                onPressed: () => setState(() =>
+                                    _privacyRequests = _loadPrivacyRequests()),
+                                icon: const Icon(Icons.refresh),
+                              ),
+                            );
+                          }
+                          if (!requestSnapshot.hasData) {
+                            return const Padding(
+                              padding: EdgeInsets.all(16),
+                              child: LinearProgressIndicator(),
+                            );
+                          }
+                          final requests = requestSnapshot.data!;
+                          if (requests.isEmpty) {
+                            return ListTile(
+                              title: Text(L.t('privacy_no_requests')),
+                            );
+                          }
+                          return Column(
+                            children: [
+                              for (final request in requests)
+                                ListTile(
+                                  title: Text(
+                                    request['requested_by_email']?.toString() ??
+                                        'Request #${request['id']}',
+                                  ),
+                                  subtitle: Text(
+                                    '${request['status']} • '
+                                    '${request['reason']?.toString() ?? L.t('delete_account')}',
+                                  ),
+                                  trailing: const {'pending', 'in_review'}
+                                          .contains(request['status'])
+                                      ? PopupMenuButton<String>(
+                                          onSelected: (status) =>
+                                              _reviewPrivacyRequest(
+                                                  request, status),
+                                          itemBuilder: (context) => [
+                                            PopupMenuItem(
+                                              value: 'in_review',
+                                              child: Text(
+                                                  L.t('privacy_mark_review')),
+                                            ),
+                                            PopupMenuItem(
+                                              value: 'completed',
+                                              child: Text(L.t(
+                                                  'privacy_complete_deletion')),
+                                            ),
+                                            PopupMenuItem(
+                                              value: 'rejected',
+                                              child: Text(L
+                                                  .t('privacy_reject_request')),
+                                            ),
+                                          ],
+                                        )
+                                      : null,
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.history),
